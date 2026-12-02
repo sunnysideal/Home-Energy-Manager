@@ -1864,8 +1864,8 @@ def make_forecast(client: HAClient, store: Store, cfg: Config, now: datetime) ->
             "rate_p": round(float(cheap_rate_p), 4),
             "source": regular_reason,
         } if selected_offpeak is not None else None),
-        "overnight_start_soc": int(overnight_start_soc),
-        "overnight_start_soc_no_slots": int(overnight_start_soc_no_slots),
+        "overnight_start_soc": int(overnight_start_soc) if overnight_start_soc is not None else None,
+        "overnight_start_soc_no_slots": int(overnight_start_soc_no_slots) if overnight_start_soc_no_slots is not None else None,
         "metering": {
             "import_entity": imp_e,
             "export_entity": exp_e,
