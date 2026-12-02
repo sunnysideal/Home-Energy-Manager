@@ -99,3 +99,26 @@ def test_runtime_image_packages_issue_91_guards():
     assert "offpeak_rollover_runtime.py /app/runtime/home_forecaster/axle_pricing_runner.py" in docker
     assert "minimise_export_runtime.py /app/runtime/controller/minimise_export_core.py" in docker
     assert "offpeak_rollover_runtime.py /app/runtime/controller/legacy_minimise_export_runtime.py" in docker
+
+
+def test_forecast_serialization_allows_missing_overnight_soc():
+    """Stale next-day tariff must not crash forecast attribute serialization."""
+    import ast
+
+    source = (ROOT / "components/home_forecaster/app/main.py").read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    forecast = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "make_forecast")
+    attrs = next(
+        node.value for node in ast.walk(forecast)
+        if isinstance(node, ast.Assign)
+        and any(isinstance(target, ast.Name) and target.id == "attrs" for target in node.targets)
+        and isinstance(node.value, ast.Dict)
+        and any(isinstance(key, ast.Constant) and key.value == "overnight_start_soc" for key in node.value.keys)
+    )
+    expressions = {key.value: value for key, value in zip(attrs.keys, attrs.values) if isinstance(key, ast.Constant)}
+    for key, variable in (("overnight_start_soc", "overnight_start_soc"),
+                          ("overnight_start_soc_no_slots", "overnight_start_soc_no_slots")):
+        expression = ast.Expression(expressions[key])
+        compiled = compile(ast.fix_missing_locations(expression), "<forecast-attrs>", "eval")
+        assert eval(compiled, {"int": int}, {variable: None}) is None
+        assert eval(compiled, {"int": int}, {variable: 42}) == 42
