@@ -210,6 +210,17 @@ async def desired_inverter_fields(controller, plan, log):
         else:
             charge_start=desired_start
         charge_rate=plan['charge']['rate_w']
+        if ((plan.get('charge') or {}).get('kind') == 'free_electricity'
+                and previous_free and observed_end == charge_end_time):
+            # Keep the observed rate of an already-running, unchanged dated
+            # free slot; ordinary forecast refreshes must not retune it.
+            observed_start_state = await controller.ha.state(controller.c['charge_slot_1_start_entity'])
+            observed_start = str((observed_start_state or {}).get('state') or '')
+            if observed_start == desired_start and controller.daily_slot_active(observed_start, observed_end):
+                observed_rate_state = await controller.ha.state(controller.c['charge_rate_entity'])
+                observed_rate = as_float((observed_rate_state or {}).get('state'))
+                if observed_rate is not None and observed_rate > 0:
+                    charge_rate = int(round(observed_rate))
     discharge_start=await controller.preserve_active_slot_start('discharge',controller.c['discharge_slot_1_start_entity'],controller.c['discharge_slot_1_end_entity'],controller.tstr(parse_dt(plan['discharge']['start'])))
     fields=[('eco',controller.c['eco_mode_entity'],'on',None),('charge_enable',controller.c['charge_schedule_enable_entity'],'on',None),('discharge_enable',controller.c['discharge_schedule_enable_entity'],'on',None),('pause_mode',controller.c['pause_mode_entity'],pause['mode'],wend),('pause_start',controller.c['pause_start_entity'],pause_start,wend),('pause_end',controller.c['pause_end_entity'],pause['end'],wend),('charge_start',controller.c['charge_slot_1_start_entity'],charge_start,wend),('charge_end',controller.c['charge_slot_1_end_entity'],charge_end_time,wend),('charge_target',controller.c['charge_slot_1_target_entity'],plan['charge']['target_soc'],wend),('charge_rate',controller.c['charge_rate_entity'],charge_rate,wend),('discharge_start',controller.c['discharge_slot_1_start_entity'],discharge_start,parse_dt(plan['offpeak']['start'])),('discharge_end',controller.c['discharge_slot_1_end_entity'],controller.tstr(parse_dt(plan['discharge']['end'])),parse_dt(plan['offpeak']['start'])),('discharge_rate',controller.c['discharge_rate_entity'],plan['discharge']['rate_w'],parse_dt(plan['offpeak']['start']))]
     reserve,_=await controller.num('battery_reserve_entity','battery_reserve',False)
