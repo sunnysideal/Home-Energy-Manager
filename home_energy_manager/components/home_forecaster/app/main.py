@@ -771,6 +771,99 @@ def apply_manual_import_overrides(rates: list[dict[str, Any]], windows: list[dic
     return sorted(result, key=lambda rate: rate["start"].astimezone(timezone.utc))
 
 
+
+def projected_free_charge_windows(
+    overrides: list[dict[str, Any]], now: datetime, horizon_end: datetime,
+    controller_state: dict[str, Any] | None,
+    regular_blocks: list[tuple[datetime, datetime]],
+    axle_event: tuple[datetime, datetime] | None = None,
+    confirmed_ev: bool = False,
+) -> list[tuple[datetime, datetime]]:
+    """Dated physical forecast of Controller's eligible one-off free charging.
+
+    Control authority remains with Controller. An absent/invalid controller mode
+    or conflicting higher-priority action must not imply a guaranteed charge.
+    The only price source is the already validated manual tariff override.
+    """
+    attrs = controller_state.get("attributes", {}) if isinstance(controller_state, dict) else {}
+    if not isinstance(attrs, dict) or attrs.get("operation_mode") not in (
+        "minimise_export", "maximise_export", "export_generated"
+    ):
+        return []
+    calibration = attrs.get("calibration") or {}
+    if not isinstance(calibration, dict) or calibration.get("state") not in ("disabled", "normal"):
+        return []
+    if attrs.get("power_down"):
+        return []
+    axle = attrs.get("axle") or {}
+    if isinstance(axle, dict) and axle.get("action") not in (
+        None, "ignored", "ready", "waiting_to_prepare",
+        "prepare_in_regular_offpeak", "protecting", "axle_armed"
+    ):
+        return []
+
+    utc_now, utc_horizon = now.astimezone(timezone.utc), horizon_end.astimezone(timezone.utc)
+    raw: list[tuple[datetime, datetime]] = []
+    try:
+        for item in overrides:
+            if not isinstance(item, dict):
+                return []
+            price = float(item.get("rate_p", 0))
+            start, end = parse_dt(item["start"]), parse_dt(item["end"])
+            if (start is None or end is None or start.utcoffset() is None or end.utcoffset() is None
+                    or not math.isfinite(price) or price < 0):
+                return []
+            a, b = start.astimezone(timezone.utc), end.astimezone(timezone.utc)
+            if b <= a:
+                return []
+            if price != 0 or b <= utc_now or a >= utc_horizon:
+                continue
+            # Charge selectors have minute precision, and must remain entirely
+            # inside the free period, matching Controller's minute rounding.
+            if a.second or a.microsecond:
+                a = (a + timedelta(minutes=1)).replace(second=0, microsecond=0)
+            b = b.replace(second=0, microsecond=0)
+            if b > a:
+                raw.append((a, b))
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return []
+
+    raw.sort()
+    merged: list[tuple[datetime, datetime]] = []
+    for a, b in raw:
+        if merged and a <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(b, merged[-1][1]))
+        else:
+            merged.append((a, b))
+
+    def overlaps(a, b, c, d):
+        return a < d and c < b
+
+    scheduled = attrs.get("discharge") or {}
+    try:
+        ds = parse_dt(scheduled.get("start")) if isinstance(scheduled, dict) else None
+        de = parse_dt(scheduled.get("end")) if isinstance(scheduled, dict) else None
+    except (TypeError, ValueError):
+        ds = de = None
+    if ds and de:
+        ds, de = ds.astimezone(timezone.utc), de.astimezone(timezone.utc)
+
+    eligible = []
+    for a, b in merged:
+        if any(overlaps(a, b, x.astimezone(timezone.utc), y.astimezone(timezone.utc))
+               for x, y in regular_blocks):
+            continue
+        if axle_event and overlaps(a, b, axle_event[0].astimezone(timezone.utc),
+                                   axle_event[1].astimezone(timezone.utc)):
+            continue
+        if ds and de and ds < de and overlaps(a, b, ds, de):
+            continue
+        if confirmed_ev and a <= utc_now < b:
+            continue
+        eligible.append((a, b))
+    return eligible
+
+
 def effective_import_price(client: HAClient, cfg: Config, now: datetime) -> tuple[Any, dict[str, Any]]:
     """Resolve the current price independently of battery simulation or forecast refresh."""
     attrs = {"friendly_name": "Home Energy Effective Import Price",
@@ -1204,6 +1297,7 @@ def simulate_battery_fractional(
     discharge_eff: float,
     axle_event: tuple[datetime, datetime] | None = None,
     ev_windows: list[tuple[datetime, datetime]] | None = None,
+    free_charge_windows: list[tuple[datetime, datetime]] | None = None,
 ) -> tuple[float, float, float, float, str, float | None, float | None]:
     """Simulate one output slot, splitting it at control transitions.
 
@@ -1219,6 +1313,11 @@ def simulate_battery_fractional(
         for boundary in axle_event:
             if slot_start.astimezone(timezone.utc) < boundary.astimezone(timezone.utc) < slot_end.astimezone(timezone.utc):
                 boundaries.append(boundary.astimezone(slot_start.tzinfo))
+    if free_charge_windows:
+        for free_start, free_end in free_charge_windows:
+            for boundary in (free_start, free_end):
+                if slot_start.astimezone(timezone.utc) < boundary.astimezone(timezone.utc) < slot_end.astimezone(timezone.utc):
+                    boundaries.append(boundary.astimezone(slot_start.tzinfo))
     if axle_event and ev_windows:
         for ev_start, ev_end in ev_windows:
             for boundary in (ev_start, ev_end):
@@ -1261,8 +1360,24 @@ def simulate_battery_fractional(
                 "discharge_rate_w": batt["max_rate_w"],
                 "pause_mode": "Disabled",
             })
-        mode = battery_mode_for_slot(a, segment_batt)
-        charge_target = active_target(a, segment_batt["charge_enabled"], segment_batt["charge_slots"])
+        # Before the 15-minute arming point, there is no inverter charge slot
+        # yet. Physically model the planned one-off free charge without changing
+        # daily HH:MM selectors (which are ambiguous across DST folds).
+        free_active = bool(free_charge_windows and any(
+            start <= a.astimezone(timezone.utc) < end for start, end in free_charge_windows
+        ))
+        actual_charge = active_target(a, batt["charge_enabled"], batt["charge_slots"])
+        actual_discharge = active_target(a, batt["discharge_enabled"], batt["discharge_slots"])
+        projected_charge_target = None
+        if free_active and not axle_active and actual_charge is None and actual_discharge is None:
+            projected_charge_target = float(batt["charge_slots"][0][2]) if batt.get("charge_slots") else 100.0
+            segment_batt = dict(batt)
+            segment_batt.update({"charge_enabled": False, "discharge_enabled": False,
+                                 "charge_slots": [], "discharge_slots": [],
+                                 "charge_rate_w": batt["max_rate_w"], "pause_mode": "Disabled"})
+        mode = "forced_charge" if projected_charge_target is not None else battery_mode_for_slot(a, segment_batt)
+        charge_target = (projected_charge_target if projected_charge_target is not None else
+                         active_target(a, segment_batt["charge_enabled"], segment_batt["charge_slots"]))
         discharge_target = active_target(a, segment_batt["discharge_enabled"], segment_batt["discharge_slots"])
         if charge_target is not None:
             charge_targets.append(charge_target)
@@ -1270,7 +1385,10 @@ def simulate_battery_fractional(
             discharge_targets.append(discharge_target)
 
         before = soc_kwh
-        soc_kwh, batt_kwh, imp, exp = simulate_battery(subslot, segment_batt, soc_kwh, charge_eff, discharge_eff)
+        soc_kwh, batt_kwh, imp, exp = simulate_battery(
+            subslot, segment_batt, soc_kwh, charge_eff, discharge_eff,
+            forced_charge_target=projected_charge_target,
+        )
 
         # Preserve the explicit BMS-idle modes within a scheduled segment.
         if mode == "forced_discharge" and discharge_target is not None and abs(batt_kwh) <= 0.0005:
@@ -1313,7 +1431,8 @@ def simulate_battery_fractional(
     )
 
 
-def simulate_battery(slot: dict[str, Any], batt: dict[str, Any], soc_kwh: float, charge_eff: float, discharge_eff: float) -> tuple[float, float, float, float]:
+def simulate_battery(slot: dict[str, Any], batt: dict[str, Any], soc_kwh: float, charge_eff: float, discharge_eff: float,
+                     forced_charge_target: float | None = None) -> tuple[float, float, float, float]:
     """Return new_soc_kwh, signed battery_kwh (AC side; + discharge), import_kwh, export_kwh."""
     load = slot["load_kwh"]
     pv = slot["pv_kwh"]
@@ -1325,7 +1444,8 @@ def simulate_battery(slot: dict[str, Any], batt: dict[str, Any], soc_kwh: float,
     slot_max_kwh_charge = batt["charge_rate_w"] / 1000.0 * hours
     slot_max_kwh_discharge = batt["discharge_rate_w"] / 1000.0 * hours
     eco_max_kwh = batt["max_rate_w"] / 1000.0 * hours
-    charge_target = active_target(slot["start_dt"], batt["charge_enabled"], batt["charge_slots"])
+    charge_target = (forced_charge_target if forced_charge_target is not None else
+                     active_target(slot["start_dt"], batt["charge_enabled"], batt["charge_slots"]))
     discharge_target = active_target(slot["start_dt"], batt["discharge_enabled"], batt["discharge_slots"])
     charge_paused = pause_blocks_charge(slot["start_dt"], batt)
     discharge_paused = pause_blocks_discharge(slot["start_dt"], batt)
@@ -1665,12 +1785,27 @@ def make_forecast(client: HAClient, store: Store, cfg: Config, now: datetime) ->
         except (KeyError, TypeError, ValueError):
             reasons.append("Axle Export event has invalid dates: physical forecast overlay skipped")
 
-    # Simulate both scenarios from the same world inputs:
-    #   forecast          = current programmed inverter slots included
+    controller_status = client.state_optional("sensor.home_energy_controller")
+    confirmed_ev = bool(active_entity and bool_state(client.state_optional(active_entity)))
+    protected_regular = [(bs, be) for bs, be, _rate in overnight_blocks]
+    if selected_offpeak:
+        protected_regular.append((selected_offpeak[0], selected_offpeak[1]))
+    free_charge_windows = projected_free_charge_windows(
+        override_windows, now, horizon_end, controller_status, protected_regular,
+        axle_event=axle_event, confirmed_ev=confirmed_ev,
+    )
+    if free_charge_windows:
+        LOG.info("Free electricity forecast: projecting %d one-off charge window(s) at %.0fW",
+                 len(free_charge_windows), batt["max_rate_w"])
+
+    # Simulate three scenarios from the same world inputs:
+    #   forecast          = current programmed inverter slots + future free charging
     #   forecast_no_slots = all forced charge/discharge slots ignored; Eco remains active
     soc_kwh = batt["capacity"] * batt["soc"] / 100.0
     no_slots_batt = battery_without_forced_slots(batt)
     no_slots_soc_kwh = soc_kwh
+    free_only_soc_kwh = soc_kwh
+    free_only_output: list[dict[str, Any]] = []
     output_slots: list[dict[str, Any]] = []
     no_slots_output: list[dict[str, Any]] = []
     forecast_soc_points: list[dict[str, Any]] = []
@@ -1699,7 +1834,8 @@ def make_forecast(client: HAClient, store: Store, cfg: Config, now: datetime) ->
             overnight_start_soc = pre_soc_pct
         soc_before_kwh = soc_kwh
         soc_kwh, batt_kwh, imp, exp, mode, charge_target, discharge_target = simulate_battery_fractional(
-            slot, batt, soc_kwh, charge_eff, discharge_eff, axle_event=axle_event, ev_windows=planned
+            slot, batt, soc_kwh, charge_eff, discharge_eff, axle_event=axle_event,
+            ev_windows=planned, free_charge_windows=free_charge_windows,
         )
         soc_pct = int(round(100 * soc_kwh / batt["capacity"]))
         # EV sits outside the battery/inverter grid meter but inside the true
@@ -1751,6 +1887,17 @@ def make_forecast(client: HAClient, store: Store, cfg: Config, now: datetime) ->
         }
         no_slots_output.append(no_out)
         no_slots_soc_points.append({"time": e.isoformat(), "soc": no_soc_pct})
+
+        # A separate no-inverter-slots + free-charge projection is used for
+        # conservative Axle preparation. It excludes unrelated daily schedules,
+        # while the public forecast continues to include actual inverter slots.
+        if free_charge_windows:
+            free_start_soc_pct = int(round(100 * free_only_soc_kwh / batt["capacity"]))
+            free_only_soc_kwh, _, _, _, _, _, _ = simulate_battery_fractional(
+                slot, no_slots_batt, free_only_soc_kwh, charge_eff, discharge_eff,
+                free_charge_windows=free_charge_windows,
+            )
+            free_only_output.append({"start": s.isoformat(), "soc": free_start_soc_pct})
 
         if LOG.isEnabledFor(logging.DEBUG):
             if abs(batt_kwh) > 0.0005:
@@ -1922,6 +2069,10 @@ def make_forecast(client: HAClient, store: Store, cfg: Config, now: datetime) ->
         },
         "tomorrow": {**tomorrow_fc, **tomorrow_ext},
         "manual_import_overrides": override_windows,
+        "projected_free_charge_windows": [
+            {"start": a.isoformat(), "end": b.isoformat()} for a, b in free_charge_windows
+        ],
+        "forecast_free_charge_no_slots": free_only_output,
         "forecast": output_slots,
         "forecast_no_slots": no_slots_output,
         "no_slots_totals": {
