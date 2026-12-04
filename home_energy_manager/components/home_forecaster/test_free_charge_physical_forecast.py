@@ -105,6 +105,12 @@ class FreeChargeForecastTest(unittest.TestCase):
         result = simulate(START, capacity_stored=6.8, batt=b, free=windows())
         self.assertAlmostEqual(result[0], 7.0, places=5)
         self.assertAlmostEqual(result[1], -(0.2 / 0.95), places=5)
+        # The Axle free-only projection has no inverter slots but must still
+        # honour the same user-owned charge target as the live forecast.
+        no_slots = module.battery_without_forced_slots(b)
+        no_slots["_forecast_user_charge_target_soc"] = 70.0
+        free_only = simulate(START, capacity_stored=6.8, batt=no_slots, free=windows())
+        self.assertAlmostEqual(free_only[0], result[0], places=5)
 
     def test_regular_window_is_excluded(self):
         self.assertEqual(windows(regular=[(START, END)]), [])
