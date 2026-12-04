@@ -471,3 +471,16 @@ def test_packaged_expired_free_electricity_restores_normal_slot(simulate):
     assert result['plan']['charge'].get('kind') != 'free_electricity'
     applied = fields(result)
     assert applied['charge_slot_1_end'] == '06:00:00'
+
+
+def test_axle_preparation_uses_only_free_charging_soc_projection(simulate):
+    baseline = simulate("axle_free_baseline", axle="future")
+    with_free = simulate("axle_free_before", axle="future", free_before_axle=True)
+    future_only = simulate("axle_free_after", axle="future", free_after_axle=True)
+    baseline_axle = baseline["plan"]["axle"]
+    improved_axle = with_free["plan"]["axle"]
+    after_axle = future_only["plan"]["axle"]
+    assert baseline_axle["forecast_soc_source"] == "forecast_no_slots"
+    assert improved_axle["forecast_soc_source"] == "forecast_free_charge_no_slots"
+    assert improved_axle["forecast_event_start_soc"] > baseline_axle["forecast_event_start_soc"]
+    assert after_axle["forecast_soc_source"] == "forecast_no_slots"
