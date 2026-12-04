@@ -451,3 +451,23 @@ def test_forecast_only_loads_no_active_controller_and_performs_no_writes(simulat
     assert result["active_controller_loaded"] is False
     assert result["writes"] == []
     assert result["published"][0]["attributes"]["control_enabled"] is False
+
+
+def test_packaged_free_electricity_programs_charge_slot_one_at_hardware_max(simulate):
+    result = simulate('free_period', free_period=True, clock_minutes=0)
+    plan = result['plan']
+    assert plan['charge']['kind'] == 'free_electricity'
+    assert plan['charge']['rate_w'] == 6000
+    assert plan['free_electricity']['action'] == 'active'
+    applied = fields(result)
+    assert applied['charge_slot_1_start'] == '14:00:00'
+    assert applied['charge_slot_1_end'] == '15:00:00'
+    assert applied['charge_rate'] == 6000
+    assert_no_unauthorised_target_write(result)
+
+
+def test_packaged_expired_free_electricity_restores_normal_slot(simulate):
+    result = simulate('free_period_expired', free_period=True, clock_minutes=61)
+    assert result['plan']['charge'].get('kind') != 'free_electricity'
+    applied = fields(result)
+    assert applied['charge_slot_1_end'] == '06:00:00'

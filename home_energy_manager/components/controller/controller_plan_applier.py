@@ -100,7 +100,7 @@ async def locked_minimise_charge_slot(controller, plan, log):
         return None
     if (plan.get('axle') or {}).get('action') not in (None, 'ignored'):
         return None
-    if plan.get('power_down'):
+    if plan.get('power_down') or (plan.get('charge') or {}).get('kind') == 'free_electricity':
         return None
     offpeak = plan.get('offpeak') or {}
     off_start = parse_dt(offpeak.get('start'))
@@ -198,11 +198,29 @@ async def desired_inverter_fields(controller, plan, log):
         observed_end_state=await controller.ha.state(controller.c['charge_slot_1_end_entity'])
         observed_end=str((observed_end_state or {}).get('state') or '')
         # An active EV half-hour is not an overnight charging session.
-        if observed_end==charge_end_time:
+        # A free slot is explicitly dated; on expiry or cancellation its old
+        # recurring clock start must NOT be preserved while restoring regular
+        # charging. Likewise, shortening a free period must not keep an old end.
+        previous = controller.db.get('status_plan') if getattr(controller, 'db', None) and controller.db.ok else None
+        previous_free = ((previous or {}).get('charge') or {}).get('kind') == 'free_electricity'
+        if previous_free or (plan.get('charge') or {}).get('kind') == 'free_electricity':
+            charge_start=desired_start
+        elif observed_end==charge_end_time:
             charge_start=await controller.preserve_active_slot_start('charge',controller.c['charge_slot_1_start_entity'],controller.c['charge_slot_1_end_entity'],desired_start)
         else:
             charge_start=desired_start
         charge_rate=plan['charge']['rate_w']
+        if ((plan.get('charge') or {}).get('kind') == 'free_electricity'
+                and previous_free and observed_end == charge_end_time):
+            # Keep the observed rate of an already-running, unchanged dated
+            # free slot; ordinary forecast refreshes must not retune it.
+            observed_start_state = await controller.ha.state(controller.c['charge_slot_1_start_entity'])
+            observed_start = str((observed_start_state or {}).get('state') or '')
+            if observed_start == desired_start and controller.daily_slot_active(observed_start, observed_end):
+                observed_rate_state = await controller.ha.state(controller.c['charge_rate_entity'])
+                observed_rate = as_float((observed_rate_state or {}).get('state'))
+                if observed_rate is not None and observed_rate > 0:
+                    charge_rate = int(round(observed_rate))
     discharge_start=await controller.preserve_active_slot_start('discharge',controller.c['discharge_slot_1_start_entity'],controller.c['discharge_slot_1_end_entity'],controller.tstr(parse_dt(plan['discharge']['start'])))
     fields=[('eco',controller.c['eco_mode_entity'],'on',None),('charge_enable',controller.c['charge_schedule_enable_entity'],'on',None),('discharge_enable',controller.c['discharge_schedule_enable_entity'],'on',None),('pause_mode',controller.c['pause_mode_entity'],pause['mode'],wend),('pause_start',controller.c['pause_start_entity'],pause_start,wend),('pause_end',controller.c['pause_end_entity'],pause['end'],wend),('charge_start',controller.c['charge_slot_1_start_entity'],charge_start,wend),('charge_end',controller.c['charge_slot_1_end_entity'],charge_end_time,wend),('charge_target',controller.c['charge_slot_1_target_entity'],plan['charge']['target_soc'],wend),('charge_rate',controller.c['charge_rate_entity'],charge_rate,wend),('discharge_start',controller.c['discharge_slot_1_start_entity'],discharge_start,parse_dt(plan['offpeak']['start'])),('discharge_end',controller.c['discharge_slot_1_end_entity'],controller.tstr(parse_dt(plan['discharge']['end'])),parse_dt(plan['offpeak']['start'])),('discharge_rate',controller.c['discharge_rate_entity'],plan['discharge']['rate_w'],parse_dt(plan['offpeak']['start']))]
     reserve,_=await controller.num('battery_reserve_entity','battery_reserve',False)

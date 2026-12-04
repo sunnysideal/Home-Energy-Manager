@@ -11,6 +11,7 @@ from controller_ha import HA
 from controller_utils import as_float, parse_dt, clamp, iso, weighted_quantile, recency_weight
 from controller_discovery import discover_from_forecast as _discover_from_forecast
 from controller_minimise_offpeak import coordinate_minimise_offpeak as _coordinate_minimise_offpeak
+from controller_free_electricity import apply_free_electricity as _apply_free_electricity
 from controller_export_generated import (
     update_effective_export_accounting as _update_effective_export_accounting,
     effective_export_accounting as _effective_export_accounting,
@@ -85,6 +86,7 @@ class Controller(_legacy.Controller):
         self.clear('planning','battery_model')
         plan = await super().plan(state, soc, window, fallback)
         plan = await _coordinate_minimise_offpeak(self, state, plan, window, fallback)
+        plan = await _apply_free_electricity(self, state, plan, window, fallback)
         if plan and plan.get('intelligent_go', {}).get('confirmed'):
             intelligent = plan['intelligent_go']
             if intelligent.get('pause_mode') == 'PauseDischarge': intelligent['pause_mode'] = 'PauseBoth'
