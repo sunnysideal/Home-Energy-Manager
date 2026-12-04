@@ -2155,6 +2155,7 @@ async def main():
     intelligent_dispatch_entity=str(cfg.get('ev_smart_charging_dispatch_entity','')).strip()
     axle_entity=str(cfg.get('axle_entity','sensor.home_energy_manager_axle')).strip()
     axle_lead_minutes=max(0,int(cfg.get('axle_discharge_lead_minutes',15)))
+    from controller_free_electricity import free_event_watch_key
     # Forecast events are wake-up signals, not forecast snapshots. Keep at most
     # one pending wake-up and always read the CURRENT HA forecast when handling
     # it. This prevents a FIFO backlog of obsolete forecast objects.
@@ -2271,10 +2272,29 @@ async def main():
                 LOG.warning('Axle boundary watch failed: %s', exc)
             await asyncio.sleep(5)
 
+    async def free_boundary_pump():
+        # Match Axle's phase watcher: dated periods, no forecast write feedback.
+        # A changed, armed, active or expired window forces a fresh controller plan.
+        last_key = None
+        while True:
+            try:
+                forecast = await ha.state(forecast_entity)
+                key = free_event_watch_key(forecast, c.now())
+                if key != last_key:
+                    LOG.info('Free electricity boundary: previous=%s current=%s; replanning', last_key, key)
+                    await enqueue_current(True)
+                    last_key = key
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                LOG.warning('Free electricity boundary watch failed: %s', exc)
+            await asyncio.sleep(5)
+
     pump=asyncio.create_task(event_pump())
     intelligent_pump=asyncio.create_task(intelligent_boundary_pump())
     sampler=None
     axle_pump=None
+    free_pump=None
     try:
         # Establish the state-change subscription before reading the current
         # forecast. Events arriving during startup are queued, not lost.
@@ -2287,6 +2307,7 @@ async def main():
         await c.startup()
         sampler=asyncio.create_task(c.sample_loop())
         axle_pump=asyncio.create_task(axle_boundary_pump())
+        free_pump=asyncio.create_task(free_boundary_pump())
 
         while not shutdown_event.is_set():
             event_task=asyncio.create_task(event_queue.get())
@@ -2332,6 +2353,10 @@ async def main():
                       c.forecast_sequence(s),c.forecast_trigger(s) or 'unknown',force)
             await c.queue(s,force=force)
     finally:
+        if free_pump:
+            free_pump.cancel()
+            try:await free_pump
+            except asyncio.CancelledError:pass
         if axle_pump:
             axle_pump.cancel()
             try:await axle_pump
