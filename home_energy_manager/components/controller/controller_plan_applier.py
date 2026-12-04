@@ -100,7 +100,7 @@ async def locked_minimise_charge_slot(controller, plan, log):
         return None
     if (plan.get('axle') or {}).get('action') not in (None, 'ignored'):
         return None
-    if plan.get('power_down'):
+    if plan.get('power_down') or (plan.get('charge') or {}).get('kind') == 'free_electricity':
         return None
     offpeak = plan.get('offpeak') or {}
     off_start = parse_dt(offpeak.get('start'))
@@ -198,7 +198,14 @@ async def desired_inverter_fields(controller, plan, log):
         observed_end_state=await controller.ha.state(controller.c['charge_slot_1_end_entity'])
         observed_end=str((observed_end_state or {}).get('state') or '')
         # An active EV half-hour is not an overnight charging session.
-        if observed_end==charge_end_time:
+        # A free slot is explicitly dated; on expiry or cancellation its old
+        # recurring clock start must NOT be preserved while restoring regular
+        # charging. Likewise, shortening a free period must not keep an old end.
+        previous = controller.db.get('status_plan') if getattr(controller, 'db', None) and controller.db.ok else None
+        previous_free = ((previous or {}).get('charge') or {}).get('kind') == 'free_electricity'
+        if previous_free or (plan.get('charge') or {}).get('kind') == 'free_electricity':
+            charge_start=desired_start
+        elif observed_end==charge_end_time:
             charge_start=await controller.preserve_active_slot_start('charge',controller.c['charge_slot_1_start_entity'],controller.c['charge_slot_1_end_entity'],desired_start)
         else:
             charge_start=desired_start
