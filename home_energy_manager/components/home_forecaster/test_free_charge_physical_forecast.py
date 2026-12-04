@@ -162,6 +162,26 @@ class FreeChargeForecastTest(unittest.TestCase):
         self.assertGreater(soc, no_free)
         self.assertEqual(simulate(second, free=win)[4], "eco")
 
+    def test_programmed_one_off_free_slot_never_repeats_tomorrow(self):
+        programmed = battery(charge_enabled=True, charge_rate_w=6000,
+                             charge_slots=[("14:00:00", "15:00:00", 100.0)])
+        status = controller_status(charge={
+            "kind": "free_electricity", "start": START.isoformat(), "end": END.isoformat(),
+        })
+        during = module.battery_with_dated_free_slot(programmed, START, status, TZ)
+        after = module.battery_with_dated_free_slot(
+            programmed, START + timedelta(days=1), status, TZ,
+        )
+        self.assertIs(during, programmed)
+        self.assertEqual(during["charge_slots"][0][:2], ("14:00:00", "15:00:00"))
+        self.assertEqual(after["charge_slots"][0][:2], ("00:00", "00:00"))
+        self.assertEqual(simulate(START + timedelta(days=1), batt=after)[4], "eco")
+        # Do not mask a different, subsequently programmed normal charge slot.
+        regular = battery(charge_enabled=True,
+                          charge_slots=[("23:30:00", "05:30:00", 100.0)])
+        self.assertIs(module.battery_with_dated_free_slot(
+            regular, START + timedelta(days=1), status, TZ), regular)
+
     def test_no_slots_counterfactual_does_not_use_future_free_charge(self):
         base = module.battery_without_forced_slots(battery())
         no_slots = simulate(START, batt=base)
