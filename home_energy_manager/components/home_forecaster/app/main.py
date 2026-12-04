@@ -1374,7 +1374,8 @@ def simulate_battery_fractional(
             segment_batt = dict(batt)
             segment_batt.update({"charge_enabled": False, "discharge_enabled": False,
                                  "charge_slots": [], "discharge_slots": [],
-                                 "charge_rate_w": batt["max_rate_w"], "pause_mode": "Disabled"})
+                                 "charge_rate_w": batt["max_rate_w"], "pause_mode": "Disabled",
+                                 "_forecast_charge_target_override": projected_charge_target})
         mode = "forced_charge" if projected_charge_target is not None else battery_mode_for_slot(a, segment_batt)
         charge_target = (projected_charge_target if projected_charge_target is not None else
                          active_target(a, segment_batt["charge_enabled"], segment_batt["charge_slots"]))
@@ -1387,7 +1388,6 @@ def simulate_battery_fractional(
         before = soc_kwh
         soc_kwh, batt_kwh, imp, exp = simulate_battery(
             subslot, segment_batt, soc_kwh, charge_eff, discharge_eff,
-            forced_charge_target=projected_charge_target,
         )
 
         # Preserve the explicit BMS-idle modes within a scheduled segment.
@@ -1431,8 +1431,7 @@ def simulate_battery_fractional(
     )
 
 
-def simulate_battery(slot: dict[str, Any], batt: dict[str, Any], soc_kwh: float, charge_eff: float, discharge_eff: float,
-                     forced_charge_target: float | None = None) -> tuple[float, float, float, float]:
+def simulate_battery(slot: dict[str, Any], batt: dict[str, Any], soc_kwh: float, charge_eff: float, discharge_eff: float) -> tuple[float, float, float, float]:
     """Return new_soc_kwh, signed battery_kwh (AC side; + discharge), import_kwh, export_kwh."""
     load = slot["load_kwh"]
     pv = slot["pv_kwh"]
@@ -1444,8 +1443,11 @@ def simulate_battery(slot: dict[str, Any], batt: dict[str, Any], soc_kwh: float,
     slot_max_kwh_charge = batt["charge_rate_w"] / 1000.0 * hours
     slot_max_kwh_discharge = batt["discharge_rate_w"] / 1000.0 * hours
     eco_max_kwh = batt["max_rate_w"] / 1000.0 * hours
-    charge_target = (forced_charge_target if forced_charge_target is not None else
-                     active_target(slot["start_dt"], batt["charge_enabled"], batt["charge_slots"]))
+    # The physical Forecaster's layered wrappers use the original five-argument
+    # simulator signature; a transient segment-local override keeps them intact.
+    charge_target = batt.get("_forecast_charge_target_override")
+    if charge_target is None:
+        charge_target = active_target(slot["start_dt"], batt["charge_enabled"], batt["charge_slots"])
     discharge_target = active_target(slot["start_dt"], batt["discharge_enabled"], batt["discharge_slots"])
     charge_paused = pause_blocks_charge(slot["start_dt"], batt)
     discharge_paused = pause_blocks_discharge(slot["start_dt"], batt)
