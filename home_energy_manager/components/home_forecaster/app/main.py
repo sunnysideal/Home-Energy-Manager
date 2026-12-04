@@ -1370,7 +1370,8 @@ def simulate_battery_fractional(
         actual_discharge = active_target(a, batt["discharge_enabled"], batt["discharge_slots"])
         projected_charge_target = None
         if free_active and not axle_active and actual_charge is None and actual_discharge is None:
-            projected_charge_target = float(batt["charge_slots"][0][2]) if batt.get("charge_slots") else 100.0
+            projected_charge_target = float(batt.get("_forecast_user_charge_target_soc",
+                                                     batt["charge_slots"][0][2] if batt.get("charge_slots") else 100.0))
             segment_batt = dict(batt)
             segment_batt.update({"charge_enabled": False, "discharge_enabled": False,
                                  "charge_slots": [], "discharge_slots": [],
@@ -1805,6 +1806,12 @@ def make_forecast(client: HAClient, store: Store, cfg: Config, now: datetime) ->
     #   forecast_no_slots = all forced charge/discharge slots ignored; Eco remains active
     soc_kwh = batt["capacity"] * batt["soc"] / 100.0
     no_slots_batt = battery_without_forced_slots(batt)
+    # The no-slots scenario removes forced selectors, not the user's charge
+    # target: retain that separately for the free-only Axle counterfactual.
+    free_only_batt = dict(no_slots_batt)
+    free_only_batt["_forecast_user_charge_target_soc"] = (
+        batt["charge_slots"][0][2] if batt.get("charge_slots") else 100.0
+    )
     no_slots_soc_kwh = soc_kwh
     free_only_soc_kwh = soc_kwh
     free_only_output: list[dict[str, Any]] = []
@@ -1896,7 +1903,7 @@ def make_forecast(client: HAClient, store: Store, cfg: Config, now: datetime) ->
         if free_charge_windows:
             free_start_soc_pct = int(round(100 * free_only_soc_kwh / batt["capacity"]))
             free_only_soc_kwh, _, _, _, _, _, _ = simulate_battery_fractional(
-                slot, no_slots_batt, free_only_soc_kwh, charge_eff, discharge_eff,
+                slot, free_only_batt, free_only_soc_kwh, charge_eff, discharge_eff,
                 free_charge_windows=free_charge_windows,
             )
             free_only_output.append({"start": s.isoformat(), "soc": free_start_soc_pct})
