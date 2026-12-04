@@ -199,6 +199,10 @@ async def run(data):
     controller.now = lambda: now
     source = forecast(now, entities, data.get("natural_soc", 4),
                       complete=not data.get("incomplete_forecast"))
+    if data.get("free_period"):
+        source["attributes"]["manual_import_overrides"] = [
+            {"start": instant(BASE), "end": instant(BASE + timedelta(hours=1)), "rate_p": 0}
+        ]
     if data.get("forecast_next_offpeak"):
         source["attributes"]["offpeak"] = {
             "start": instant(CHEAP_START + timedelta(days=1)),
