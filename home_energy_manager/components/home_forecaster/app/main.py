@@ -864,6 +864,39 @@ def projected_free_charge_windows(
     return eligible
 
 
+def battery_with_dated_free_slot(
+    batt: dict[str, Any], at: datetime, controller_state: dict[str, Any] | None, tz: ZoneInfo,
+) -> dict[str, Any]:
+    """Do not repeat yesterday's one-off free charge in a future SOC forecast.
+
+    Inverter HH:MM selectors are recurring, but Controller owns their dated
+    lifetime and restores the regular schedule after expiry. Suppress the
+    obsolete slot 1 in *simulation only*, and only when it still matches the
+    dated Controller free plan. Other scheduled slots remain untouched.
+    """
+    attrs = controller_state.get("attributes", {}) if isinstance(controller_state, dict) else {}
+    charge = attrs.get("charge") if isinstance(attrs, dict) else None
+    if not isinstance(charge, dict) or charge.get("kind") != "free_electricity":
+        return batt
+    try:
+        start, end = parse_dt(charge.get("start")), parse_dt(charge.get("end"))
+    except (ValueError, TypeError):
+        return batt
+    if not start or not end or at.astimezone(timezone.utc) < end.astimezone(timezone.utc):
+        return batt
+    slots = batt.get("charge_slots") or []
+    if not slots:
+        return batt
+    selected_start = parse_hhmm(slots[0][0])
+    selected_end = parse_hhmm(slots[0][1])
+    if (selected_start != (start.astimezone(tz).hour, start.astimezone(tz).minute)
+            or selected_end != (end.astimezone(tz).hour, end.astimezone(tz).minute)):
+        return batt
+    adjusted = dict(batt)
+    adjusted["charge_slots"] = [("00:00", "00:00", slots[0][2]), *slots[1:]]
+    return adjusted
+
+
 def effective_import_price(client: HAClient, cfg: Config, now: datetime) -> tuple[Any, dict[str, Any]]:
     """Resolve the current price independently of battery simulation or forecast refresh."""
     attrs = {"friendly_name": "Home Energy Effective Import Price",
@@ -1843,7 +1876,8 @@ def make_forecast(client: HAClient, store: Store, cfg: Config, now: datetime) ->
             overnight_start_soc = pre_soc_pct
         soc_before_kwh = soc_kwh
         soc_kwh, batt_kwh, imp, exp, mode, charge_target, discharge_target = simulate_battery_fractional(
-            slot, batt, soc_kwh, charge_eff, discharge_eff, axle_event=axle_event,
+            slot, battery_with_dated_free_slot(batt, s, controller_status, tz),
+            soc_kwh, charge_eff, discharge_eff, axle_event=axle_event,
             ev_windows=planned, free_charge_windows=free_charge_windows,
         )
         soc_pct = int(round(100 * soc_kwh / batt["capacity"]))
