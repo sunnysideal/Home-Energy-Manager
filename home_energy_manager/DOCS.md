@@ -447,10 +447,18 @@ When your supplier announces a free electricity period, open **Settings → Apps
 
 Periods are one-off, not recurring. They are stored by the app and remain available after restarting Home Assistant or the app. You do not need to create a template sensor, edit YAML, or restart the app when adding or removing a period. The displayed times use your Home Assistant timezone; ensure your device is set to the same timezone when entering a period.
 
-The forecaster uses 0 p/kWh for import within a saved period and the usual supplier import price outside it. It checks for saved-period changes approximately every five seconds and updates its forecast. The regular overnight off-peak period is still identified from the supplier tariff, not these manual periods. Adding a period does not directly command the battery, hot water or calibration. Supplier billing and any later account credit are not changed by the app.
+The forecaster uses 0 p/kWh for import within a saved period and the usual supplier import price outside it. It checks for saved-period changes approximately every five seconds and updates its forecast. The regular overnight off-peak period is still identified from the supplier tariff, not these manual periods. Adding a period triggers automatic battery charging in active controller modes as described below; it does not control hot water or calibration. Supplier billing and any later account credit are not changed by the app.
 
 If **Open Web UI** is missing, confirm you are running an app version that includes the free-electricity editor. If the forecast does not reflect a newly saved period, check the app log and `sensor.home_energy_forecast_health`.
 
+
+### Automatic battery charging during free periods
+
+In an active battery-control mode (`minimise_export`, `maximise_export` or `export_generated`), the Controller uses the dated **Free electricity periods** configured above to schedule forced battery charging at the inverter's reported maximum charging rate. Adjacent free periods are combined. Charge slot 1 is programmed **15 minutes before** each free period, to begin at the free period's start and finish at its end. The controller automatically restores its usual overnight charge plan afterwards, including following a restart. Neither a second charge slot nor a separate automation is required.
+
+This temporary charge uses the current `battery.inverter_max_rate_w` configured Home Assistant entity; it does not use the normal preferred/max C-rate settings. The controller does **not** write the user-owned inverter charge-target SOC. Charging can stop when that existing inverter SOC target is reached. The Controller does not currently reduce overnight charging in anticipation of free electricity.
+
+For safety, free charging will not replace an already-running independently owned charging session, overlap a regular overnight tariff window, or override required Axle, Power Down, calibration or confirmed EV charging controls. Free charging is only scheduled from valid dated manual periods; ordinary supplier cheap-rate slots and Intelligent EV dispatches remain governed by their existing policies. `forecast_only` and `axle_only` remain unaffected.
 
 ### Current effective import price
 
