@@ -209,6 +209,18 @@ async def run(data):
             "end": instant(CHEAP_END + timedelta(days=1)),
             "rate_p": 6.99,
         }
+    if data.get("free_before_axle") or data.get("free_after_axle"):
+        free_start = (BASE + timedelta(hours=1)) if data.get("free_before_axle") else AXLE_END
+        free_end = free_start + timedelta(hours=1)
+        source["attributes"]["projected_free_charge_windows"] = [
+            {"start": instant(free_start), "end": instant(free_end)}
+        ]
+        # The Forecaster owns the physical SOC projection. This fixture tests
+        # that Axle consumes the resulting independently published trajectory.
+        source["attributes"]["forecast_free_charge_no_slots"] = [
+            {"start": row["start"], "soc": min(100, float(row["soc"]) + 25)}
+            for row in source["attributes"]["forecast_no_slots"]
+        ]
     if "arrival_soc" in data:
         source["attributes"]["overnight_start_soc_no_slots"] = data["arrival_soc"]
     assert controller.discover_from_forecast(source)
