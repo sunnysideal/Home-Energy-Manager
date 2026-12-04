@@ -118,6 +118,14 @@ Any person or AI modifying this project MUST read this file before changing cont
     - The calibration recharge logical objective is 100% and may use any charge rate up to the hardware maximum required to complete within the same regular off-peak window; the normal preferred/max C-rate planning limits must not prevent completion of a calibration recharge.
     - If there is insufficient regular off-peak time for the reserve dwell, recharge to 100%, and configured charge safety margin, postpone the deep calibration rather than extend the recharge into peak-rate time.
 
+### One-off free electricity charging
+
+- In active normal optimisation modes, dated 0 p/kWh manual import overrides from Home Forecaster may temporarily arm inverter charge slot 1 up to 15 minutes before a free period. Adjacent/overlapping free windows are merged.
+- Free charging is lower priority than active supplier regular off-peak charging, calibration, confirmed EV Smart Charging, Power Down and Axle interventions; never disrupt an independently owned active charge or a scheduled forced export.
+- The charge rate comes from the discovered inverter maximum charging-rate entity (hardware limit), not the preferred or maximum normal overnight C-rate. The logical objective is 100% SOC; the user-owned inverter charge-target entity MUST NOT be written.
+- Free slots are one-off: a watcher forces replanning on edit, arming, start and end, and after expiry the underlying normal plan must be freshly calculated and the daily-repeating inverter slot restored. The forecaster remains the price authority; no direct access to its private storage.
+- Normal overnight targets and charging strategy remain unchanged; free charging does not proactively reduce the previous overnight charge.
+
 ### Safety and priorities
 
 12. **Safety buffer is protected**
