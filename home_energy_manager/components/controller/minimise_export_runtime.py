@@ -294,7 +294,29 @@ async def _apply_axle_overlay(controller, forecast, plan, window, capacity, rese
             diagnostics['action'] = 'axle_armed'
         plan['axle'] = diagnostics; log_decision(); return plan
 
-    forecast_event_soc = controller.soc_at(forecast, start, 'forecast_no_slots'); live_soc = await controller.live_soc()
+    # Forecast the benefit of any *eligible* dated free charge before Axle.
+    # Use a no-ordinary-slots counterfactual so programmed overnight/EV slots
+    # cannot cause an optimistic reduction in the Axle preparation requirement.
+    # When no free charge is projected, preserve the original no-slots policy.
+    forecast_attrs = forecast.get('attributes', {}) if isinstance(forecast, dict) else {}
+    free_before_event = False
+    for free in forecast_attrs.get('projected_free_charge_windows') or []:
+        if not isinstance(free, dict):
+            continue
+        try:
+            free_start = core.parse_dt(free.get('start'))
+            free_end = core.parse_dt(free.get('end'))
+            if (free_start and free_end and free_start < free_end
+                    and free_end.astimezone(timezone.utc) <= start.astimezone(timezone.utc)
+                    and free_end.astimezone(timezone.utc) > now.astimezone(timezone.utc)):
+                free_before_event = True
+                break
+        except (TypeError, ValueError):
+            continue
+    soc_source = ('forecast_free_charge_no_slots' if free_before_event and
+                  forecast_attrs.get('forecast_free_charge_no_slots') else 'forecast_no_slots')
+    forecast_event_soc = controller.soc_at(forecast, start, soc_source); live_soc = await controller.live_soc()
+    diagnostics['forecast_soc_source'] = soc_source
     if forecast_event_soc is None:
         forecast_event_soc = live_soc; coverage_complete = False
     else:
