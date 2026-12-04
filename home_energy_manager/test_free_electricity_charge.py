@@ -190,6 +190,13 @@ def test_active_free_charge_keeps_same_slot_and_rate():
     result = apply(c)
     assert result['charge']['kind'] == 'free_electricity'
     assert result['charge']['rate_w'] == 6000
+    # The active inverter rate, even if different from a fresh planning value,
+    # is locked for an unchanged one-off free interval.
+    c.ha.values['cr'] = '5800'
+    actual_fields = asyncio.run(desired_inverter_fields(c, result, c.LOG))
+    by_name = {name: val for name, _entity, val, _until in actual_fields}
+    assert (by_name['charge_start'], by_name['charge_end'], by_name['charge_rate']) == (
+        '14:00:00', '15:00:00', 5800)
 
 
 def test_active_unowned_charge_is_never_interrupted():
