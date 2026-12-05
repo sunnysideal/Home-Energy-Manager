@@ -2,7 +2,7 @@
 import asyncio
 from datetime import datetime, timedelta, timezone
 
-from controller_battery import choose_rate_and_start, projected_charge_start_soc, soc_at
+from controller_battery import choose_rate_and_start, givtcp_aio_charge_rates, projected_charge_start_soc, soc_at
 from controller_minimise_offpeak import coordinate_minimise_offpeak
 
 TZ = timezone.utc
@@ -69,8 +69,8 @@ class Controller:
     def charge_minutes(self, soc, target, rate, capacity):
         return max(0, target-soc)*capacity/100/(rate/1000)*60
 
-    def choose_rate_and_start(self, state, window, target, capacity, reserve, adjust, max_charge, earliest=None):
-        return choose_rate_and_start(self, state, window, target, capacity, reserve, adjust, max_charge, earliest)
+    def choose_rate_and_start(self, state, window, target, capacity, reserve, adjust, max_charge, earliest=None, *, rates=()):
+        return choose_rate_and_start(self, state, window, target, capacity, reserve, adjust, max_charge, earliest, rates=rates)
 
     def choose_rate(self, soc, target, capacity, window, max_charge):
         return int(max_charge)
@@ -149,3 +149,76 @@ def test_ev_confirmed_inside_regular_window_still_uses_normal_charge_planner():
     assert result['pause']['mode'] == 'Disabled'
     assert result['charge']['planned_kwh'] > 0
     assert datetime.fromisoformat(result['charge']['end']) == END
+
+
+class GivTcpAio(Controller):
+    def __init__(self):
+        super().__init__(START - timedelta(hours=1))
+        self.c.update(charge_rate_entity='number.givtcp_aio_battery_charge_rate',
+                      preferred_charge_c_rate=.25, max_charge_c_rate=.4)
+        self.ha = self
+        self.values = {
+            'sensor.givtcp_aio_invertor_type': 'All_in_one',
+            'sensor.givtcp_aio_battery_capacity_kwh': 15.964,
+        }
+        for band in self._battery_model_attrs['bands']:
+            band['effective_factor'] = .95
+
+    async def state(self, entity):
+        return {'state': self.values.get(entity, 'unavailable')}
+
+    async def num(self, name, *_args):
+        return {'battery_capacity_entity': 13.71,
+                'inverter_max_charge_rate_entity': 6000,
+                'battery_reserve_entity': 4}[name], True
+
+    def charge_minutes(self, soc, target, rate, capacity):
+        return super().charge_minutes(soc, target, rate, capacity) / .95
+
+
+def test_givtcp_full_charge_starts_earlier_at_the_writable_rate():
+    controller = GivTcpAio()
+    state = forecast(start_soc=20, loss_per_hour=0)
+    for _, _, _, slot in state['intervals']:
+        slot['soc'] = 4
+    quantised = run(controller, state, plan(target=100))
+    controller.values.pop('sensor.givtcp_aio_invertor_type')
+    continuous = run(controller, state, plan(target=100))
+
+    assert continuous['charge']['rate_w'] == 3428
+    assert quantised['charge']['rate_w'] == 3352
+    original_start = datetime.fromisoformat(continuous['charge']['start'])
+    revised_start = datetime.fromisoformat(quantised['charge']['start'])
+    assert timedelta(minutes=5) <= original_start - revised_start <= timedelta(minutes=6)
+    assert datetime.fromisoformat(quantised['charge']['end']) == END
+    assert quantised['forecast']['charge_target_reachable']
+
+    controller.values['sensor.givtcp_aio_invertor_type'] = 'All_in_one'
+    window = {'start': START, 'end': END, 'rate_p': 7}
+    observed = asyncio.run(coordinate_minimise_offpeak(
+        controller, state, plan(100), window, confirmed_rate=3192))
+    assert observed['charge']['rate_w'] == 3192
+    assert datetime.fromisoformat(observed['charge']['start']) < revised_start
+
+
+def test_givtcp_uses_the_next_supported_rate_if_preferred_cannot_fit():
+    controller = GivTcpAio()
+    state = forecast(start_soc=20, loss_per_hour=0)
+    for _, _, _, slot in state['intervals']:
+        slot['soc'] = 4
+    window = {'start': END - timedelta(minutes=253), 'end': END, 'rate_p': 7}
+
+    result = asyncio.run(coordinate_minimise_offpeak(controller, state, plan(100), window))
+    assert result['charge']['rate_w'] == 3512
+    assert datetime.fromisoformat(result['charge']['start']) >= window['start']
+    assert result['forecast']['charge_target_reachable']
+
+
+def test_givtcp_supported_rates_use_rate_capacity_and_respect_both_limits():
+    controller = GivTcpAio()
+    controller.values['sensor.givtcp_aio_battery_rate_capacity_kwh'] = 16.0
+    limited_by_config = asyncio.run(givtcp_aio_charge_rates(controller, 13.71, 6000))
+    limited_by_hardware = asyncio.run(givtcp_aio_charge_rates(controller, 13.71, 5000))
+    assert 3360 in limited_by_config
+    assert limited_by_config[-1] == 5440
+    assert limited_by_hardware[-1] == 5000

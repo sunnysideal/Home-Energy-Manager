@@ -8,7 +8,7 @@ remain unchanged.
 import asyncio
 from datetime import datetime, time, timedelta, timezone
 from controller_utils import parse_dt, iso, as_float
-from controller_minimise_offpeak import active_or_next_offpeak
+from controller_minimise_offpeak import active_or_next_offpeak, coordinate_minimise_offpeak
 
 
 def _positive_transfer(slot):
@@ -228,7 +228,7 @@ async def desired_inverter_fields(controller, plan, log):
     return fields
 
 
-async def apply_plan(controller, plan, log):
+async def apply_plan(controller, plan, log, *, forecast=None):
     apply_started=asyncio.get_running_loop().time(); controller.confirmed_writes_this_apply=0; fields=await desired_inverter_fields(controller,plan,log); results=[]
     # Charge selectors are written individually. Neutralise an active charge
     # before replacing its window; re-arm only after both values are confirmed.
@@ -236,6 +236,18 @@ async def apply_plan(controller, plan, log):
     current_start=await controller.ha.state(controller.c['charge_slot_1_start_entity'])
     current_end=await controller.ha.state(controller.c['charge_slot_1_end_entity'])
     active=controller.daily_slot_active(str((current_start or {}).get('state') or ''),str((current_end or {}).get('state') or ''))
+    charge = plan['charge']
+    if (not active and charge.get('givtcp_rate_window_end') == charge['end']
+            and charge.get('kind') in (None, '', 'regular', 'minimise_export', 'overnight')
+            and _positive_transfer(charge)[2]):
+        confirmed = await confirm_givtcp_overnight_rate(controller, plan, field_map['charge_rate'], forecast, log)
+        if confirmed:
+            fields = await desired_inverter_fields(controller, plan, log)
+            fields = [item for item in fields if item[0] != 'charge_rate']
+        else:
+            # Preserve the programmed charge schedule and still apply independent settings.
+            fields = [item for item in fields if not item[0].startswith('charge_')]
+            results.append(False)
     changed=(str((current_start or {}).get('state') or '')!=str(field_map['charge_start'][2]) or
              str((current_end or {}).get('state') or '')!=str(field_map['charge_end'][2]))
     if active and changed:
@@ -252,6 +264,35 @@ async def apply_plan(controller, plan, log):
         field_started=asyncio.get_running_loop().time(); result=await controller.ensure(*item); results.append(result); elapsed=asyncio.get_running_loop().time()-field_started
         if elapsed>=1.0:log.info('Apply timing: field=%s elapsed=%.3fs result=%s',item[0],elapsed,'ok' if result else 'failed')
     log.info('Apply timing: total=%.3fs fields=%d writes_confirmed=%d success=%s',asyncio.get_running_loop().time()-apply_started,len(fields),controller.confirmed_writes_this_apply,'yes' if all(results) else 'no'); return all(results)
+
+
+async def confirm_givtcp_overnight_rate(controller, plan, rate_field, forecast, log):
+    """Confirm the watt setting before programming an unstarted regular slot."""
+    if await controller.ensure(*rate_field, exact_rate=True):
+        return True
+
+    # A controller pass can take long enough to cross the previous slot start.
+    # Leave that charge alone if it has begun while verifying the rate.
+    start = await controller.ha.state(controller.c['charge_slot_1_start_entity'])
+    end = await controller.ha.state(controller.c['charge_slot_1_end_entity'])
+    if controller.daily_slot_active(str((start or {}).get('state') or ''),
+                                    str((end or {}).get('state') or '')):
+        return False
+
+    field, entity, expected, _ = rate_field
+    observed, readable = await controller.readable(entity)
+    rate = as_float(observed) if readable else None
+    if forecast is None or rate is None:
+        return False
+    window = plan['offpeak']
+    window = {'start': parse_dt(window['start']), 'end': parse_dt(window['end']), 'rate_p': window['rate_p']}
+    updated = await coordinate_minimise_offpeak(controller, forecast, plan, window, confirmed_rate=rate)
+    if updated is None:
+        return False
+    controller.clear('write', field)
+    log.warning('GivTCP overnight rate: requested %dW, confirmed %.0fW; re-planned charge as %s to %s',
+                expected, rate, plan['charge']['start'], plan['charge']['end'])
+    return True
 
 
 def observed_charge_within_offpeak(start_text, end_text, window, tz):

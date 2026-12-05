@@ -4,9 +4,11 @@ import logging
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
+from components.controller import controller_plan_applier
 from components.controller.controller_plan_applier import (
-    desired_inverter_fields, locked_minimise_charge_slot,
+    apply_plan, desired_inverter_fields, locked_minimise_charge_slot,
 )
+from controller_legacy_core import Controller as ControllerCore
 
 TZ = ZoneInfo("Europe/London")
 NOW = datetime(2026, 9, 22, 5, 50, tzinfo=TZ)
@@ -226,3 +228,83 @@ def test_running_overnight_slot_survives_an_extended_current_tariff():
     observed = fields(c, p)
     assert (observed['charge_start'], observed['charge_end'], observed['charge_rate']) == (
         '01:46:00', '06:00:00', 3512)
+
+
+def test_givtcp_charge_rate_check_distinguishes_adjacent_steps():
+    c = Controller()
+    assert ControllerCore.match(c, 'charge_rate', '3352', 3512)
+    assert not ControllerCore.match(c, 'charge_rate', '3352', 3512, exact_rate=True)
+    assert ControllerCore.match(c, 'charge_rate', '3353', 3352, exact_rate=True)
+
+
+def test_givtcp_confirms_rate_before_programming_future_slot():
+    c = Controller(now=datetime(2026, 9, 21, 22, tzinfo=TZ))
+    applied = []
+
+    async def ensure(field, entity, value, _window_end, *, exact_rate=False):
+        applied.append((field, value, exact_rate))
+        return True
+
+    c.ensure = ensure
+    charge = {**plan()['charge'], 'rate_w': 3352, 'planned_kwh': 13.16,
+              'givtcp_rate_window_end': OFFPEAK['end']}
+    p = plan(charge=charge)
+    assert asyncio.run(apply_plan(c, p, logging.getLogger(__name__)))
+    assert applied[0] == ('charge_rate', 3352, True)
+    assert sum(field == 'charge_rate' for field, _, _ in applied) == 1
+    assert ('charge_end', '06:00:00', False) in applied
+
+
+def test_givtcp_reschedules_with_the_saved_rate_before_writing_times(monkeypatch):
+    c = Controller(now=datetime(2026, 9, 21, 22, tzinfo=TZ))
+    applied = []
+
+    async def ensure(field, entity, value, _window_end, *, exact_rate=False):
+        applied.append((field, value, exact_rate))
+        return not exact_rate
+
+    async def readable(entity):
+        assert entity == 'cr'
+        return '3352', True
+
+    async def recalculate(controller, forecast, p, window, *, confirmed_rate):
+        assert confirmed_rate == 3352
+        assert window['end'] == datetime.fromisoformat(OFFPEAK['end'])
+        p['charge'].update(start='2026-09-22T01:41:00+01:00', rate_w=3352)
+        return p
+
+    c.ensure = ensure
+    c.readable = readable
+    c.clear = lambda *_args: None
+    monkeypatch.setattr(controller_plan_applier, 'coordinate_minimise_offpeak', recalculate)
+    charge = {**plan()['charge'], 'start': '2026-09-22T01:47:00+01:00',
+              'rate_w': 3512, 'planned_kwh': 13.16, 'givtcp_rate_window_end': OFFPEAK['end']}
+    p = plan(charge=charge)
+
+    assert asyncio.run(apply_plan(c, p, logging.getLogger(__name__), forecast={}))
+    assert applied[0] == ('charge_rate', 3512, True)
+    assert sum(field == 'charge_rate' for field, _, _ in applied) == 1
+    assert ('charge_start', '01:41:00', False) in applied
+    assert p['charge']['rate_w'] == 3352
+
+
+def test_givtcp_rate_is_not_reverified_for_running_charge_or_free_overlay():
+    async def applied_rates(controller, p):
+        rates = []
+
+        async def ensure(field, entity, value, _window_end, *, exact_rate=False):
+            if field == 'charge_rate':
+                rates.append((value, exact_rate))
+            return True
+
+        controller.ensure = ensure
+        assert await apply_plan(controller, p, logging.getLogger(__name__))
+        return rates
+
+    charge = {**plan()['charge'], 'rate_w': 3352, 'planned_kwh': 13.16,
+              'givtcp_rate_window_end': OFFPEAK['end']}
+    assert asyncio.run(applied_rates(Controller(), plan(charge=charge))) == [(3296, False)]
+
+    c = Controller(now=datetime(2026, 9, 21, 22, tzinfo=TZ))
+    free = {**charge, 'kind': 'free_electricity', 'rate_w': 6000}
+    assert asyncio.run(applied_rates(c, plan(charge=free))) == [(6000, False)]

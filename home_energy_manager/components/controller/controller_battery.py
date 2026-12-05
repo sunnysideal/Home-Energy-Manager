@@ -6,6 +6,7 @@ generic, persisted, or last-known model fallback for charge-duration planning.
 """
 
 from datetime import timezone
+from math import isfinite
 
 from controller_utils import as_float, clamp, parse_dt
 
@@ -138,7 +139,46 @@ def latest_charge_start_for_rate(c,s,w,target,rate,cap,reserve,adjust,earliest=N
     return best,projected_charge_start_soc(c,s,best,adjust,reserve),True
 
 
-def choose_rate_and_start(c,s,w,target,cap,reserve,adjust,hw,earliest=None):
+async def givtcp_aio_charge_rates(controller, capacity, hardware_max):
+    """Return writable watt settings for the GivTCP All-in-One watt control."""
+    entity = controller.c.get('charge_rate_entity', '')
+    if not (entity.startswith('number.givtcp_') and entity.endswith('_battery_charge_rate')) or not hardware_max:
+        return ()
+    device = entity.removeprefix('number.').removesuffix('_battery_charge_rate')
+    model = await controller.ha.state(f'sensor.{device}_invertor_type')
+    model_name = str((model or {}).get('state', '')).lower().replace('_', ' ').replace('-', ' ')
+    if model_name.strip() not in ('all in one', 'aio'):
+        return ()
+    for suffix in ('battery_rate_capacity_kwh', 'battery_capacity_kwh'):
+        state = await controller.ha.state(f'sensor.{device}_{suffix}')
+        nominal_capacity = as_float((state or {}).get('state'))
+        if nominal_capacity is not None and isfinite(nominal_capacity) and nominal_capacity > 0:
+            step_w = nominal_capacity * 10.0
+            break
+    else:
+        return ()
+
+    configured_max = capacity * 1000 * float(controller.c.get('max_charge_c_rate', .4))
+    # GivTCP publishes integer watts from the 1% register, clipped at the inverter maximum.
+    rates = {int(min(percent * step_w, hardware_max)) for percent in range(1, 51)
+             if min(percent * step_w, hardware_max) <= configured_max}
+    return tuple(sorted(rates - {0}))
+
+
+def preferred_and_faster_rates(c, cap, rates):
+    preferred = cap * 1000 * float(c.c.get('preferred_charge_c_rate', .25))
+    first = min(range(len(rates)), key=lambda index: abs(rates[index] - preferred))
+    return rates[first:]
+
+
+def choose_rate_and_start(c,s,w,target,cap,reserve,adjust,hw,earliest=None,*,rates=()):
+    if rates:
+        for rate in preferred_and_faster_rates(c, cap, rates):
+            start, soc, feasible = latest_charge_start_for_rate(c,s,w,target,rate,cap,reserve,adjust,earliest)
+            if feasible:
+                return rate,start,soc,True
+        return rate,start,soc,False
+
     preferred=cap*1000*float(c.c.get('preferred_charge_c_rate',.25)); maximum=cap*1000*float(c.c.get('max_charge_c_rate',.4))
     if hw:maximum=min(maximum,hw)
     preferred=min(preferred,maximum); earliest=max(w['start'],earliest or w['start'],key=lambda dt:dt.astimezone(timezone.utc))
@@ -157,10 +197,12 @@ def choose_rate_and_start(c,s,w,target,cap,reserve,adjust,hw,earliest=None):
     return int(round(best[0])),best[1],best[2],True
 
 
-def choose_rate(c,soc,target,cap,w,hw):
+def choose_rate(c,soc,target,cap,w,hw,*,rates=()):
     preferred=cap*1000*float(c.c.get('preferred_charge_c_rate',.25)); maximum=cap*1000*float(c.c.get('max_charge_c_rate',.4)); maximum=min(maximum,hw) if hw else maximum; preferred=min(preferred,maximum)
     avail=(w['end'].astimezone(timezone.utc)-w['start'].astimezone(timezone.utc)).total_seconds()/60; margin=float(c.c.get('charge_safety_margin_minutes',10))
     fits=lambda rate:charge_minutes(c,soc,target,rate,cap)+margin<=avail
+    if rates:
+        return next((rate for rate in preferred_and_faster_rates(c, cap, rates) if fits(rate)), rates[-1])
     if fits(preferred):return int(round(preferred))
     if maximum<=preferred or not fits(maximum):return int(round(maximum))
     lo,hi=preferred,maximum

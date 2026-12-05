@@ -272,10 +272,12 @@ async def _entity_float(controller, entity_id):
     return core.as_float(st.get('state')) if st else None
 
 
-async def _ensure_without_charge_target(self, field, entity, desired, window_end):
+async def _ensure_without_charge_target(self, field, entity, desired, window_end, *, exact_rate=False):
     if field == 'charge_target':
         core.LOG.info('Charge target write suppressed: logical_target=%s entity=%s; charge quantity is controlled by duration/rate', desired, entity)
         return True
+    if exact_rate:
+        return await _original_ensure(self, field, entity, desired, window_end, exact_rate=True)
     return await _original_ensure(self, field, entity, desired, window_end)
 
 

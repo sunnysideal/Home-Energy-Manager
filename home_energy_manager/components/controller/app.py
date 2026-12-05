@@ -62,9 +62,9 @@ class Controller(_legacy.Controller):
     def planned_discharge_soc_adjustment(self,state,ds,de,rate_w,cap,reserve):return _planned_discharge_soc_adjustment(self,state,ds,de,rate_w,cap,reserve)
     def projected_charge_start_soc(self,state,when,adjust,reserve):return _projected_charge_start_soc(self,state,when,adjust,reserve)
     def latest_charge_start_for_rate(self,state,window,target,rate,cap,reserve,adjust,earliest=None):return _latest_charge_start_for_rate(self,state,window,target,rate,cap,reserve,adjust,earliest)
-    def choose_rate_and_start(self,state,window,target,cap,reserve,adjust,hw,earliest=None):return _choose_rate_and_start(self,state,window,target,cap,reserve,adjust,hw,earliest)
+    def choose_rate_and_start(self,state,window,target,cap,reserve,adjust,hw,earliest=None,*,rates=()):return _choose_rate_and_start(self,state,window,target,cap,reserve,adjust,hw,earliest,rates=rates)
     def charge_minutes(self,soc,target,rate,cap):return _charge_minutes(self,soc,target,rate,cap)
-    def choose_rate(self,soc,target,cap,window,hw):return _choose_rate(self,soc,target,cap,window,hw)
+    def choose_rate(self,soc,target,cap,window,hw,*,rates=()):return _choose_rate(self,soc,target,cap,window,hw,rates=rates)
     def offpeak_from_forecast(self,state):return _offpeak_from_forecast(self,state)
     def persist_offpeak(self,window):return _persist_offpeak(self,window)
     def fallback_offpeak(self):return _fallback_offpeak(self)
@@ -98,7 +98,7 @@ class Controller(_legacy.Controller):
         # Keep non-model session/accounting lifecycle in the compatibility core,
         # but do not run Controller top-completion learning.
         await super().finish_session(n,end_soc)
-    async def apply(self,plan):return await _apply_plan(self,plan,_legacy.LOG)
+    async def apply(self,plan,forecast=None):return await _apply_plan(self,plan,_legacy.LOG,forecast=forecast)
     async def safe(self,window,cap=None,hw=None):return await _apply_safe_fallback(self,window,cap,hw)
 
 _legacy.Controller = Controller

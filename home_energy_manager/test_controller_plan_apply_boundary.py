@@ -14,7 +14,7 @@ def test_plan_applier_exists_and_is_packaged():
 def test_composition_root_routes_normal_and_fallback_apply():
     source=(CONTROLLER/'app.py').read_text()
     assert 'from controller_plan_applier import apply_plan as _apply_plan, apply_safe_fallback as _apply_safe_fallback' in source
-    assert 'async def apply(self,plan):return await _apply_plan(self,plan,_legacy.LOG)' in source
+    assert 'return await _apply_plan(self,plan,_legacy.LOG,forecast=forecast)' in source
     assert 'async def safe(self,window,cap=None,hw=None):return await _apply_safe_fallback(self,window,cap,hw)' in source
 
 
