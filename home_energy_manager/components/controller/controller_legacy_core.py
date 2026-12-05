@@ -1089,11 +1089,12 @@ class Controller:
             'observed_c_pct':(obs/(cap*1000.0))*100.0 if obs is not None else None,
             'step_w_per_1pct_c':cap*10.0,
         }
-    def match(self,f,o,d):
+    def match(self,f,o,d,*,exact_rate=False):
         if not o:return False
         if f.endswith('rate'):
             a,b=as_float(o),as_float(d)
             if a is None or b is None:return False
+            if exact_rate:return abs(a-b)<=1
             # GivEnergy/GivTCP rate readback can be quantised relative to the
             # battery C-rate rather than reproducing the requested watt value
             # exactly. For testing, accept a small approximation window.
@@ -1104,7 +1105,7 @@ class Controller:
             a,b=as_float(o),as_float(d); return a is not None and b is not None and abs(a-b)<.5
         if f.endswith('start') or f.endswith('end'):return str(o)[:5]==str(d)[:5]
         return str(o).lower()==str(d).lower()
-    async def ensure(self,f,e,d,wend=None):
+    async def ensure(self,f,e,d,wend=None,*,exact_rate=False):
         loop=asyncio.get_running_loop()
         ensure_started=loop.time()
         read_started=loop.time()
@@ -1113,13 +1114,14 @@ class Controller:
         if not rd:
             LOG.warning('Write timing: field=%s entity=%s initial_read=%.3fs readback=unavailable',f,e,initial_read)
             self.err('input',f,'Readback unavailable; field unverified',65); return False
-        if self.match(f,o,d):
+        if self.match(f,o,d,exact_rate=exact_rate):
             self.clear('write',f)
             return True
         att=int(self.c.get('write_retry_attempts',4)); base_delay=int(self.c.get('write_retry_delay_seconds',10))
+        if exact_rate:att=1  # The overnight planner can use a different verified setting.
         LOG.info('Write needed: field=%s entity=%s observed=%r desired=%r initial_read=%.3fs attempts=%d retry_backoff=%ds',
                  f,e,o,d,initial_read,att,base_delay)
-        if f.endswith('rate'):
+        if f.endswith('rate') and not exact_rate:
             diag=await self.rate_diagnostics(d,o)
             if diag:
                 LOG.info('Rate diagnostic: field=%s capacity=%.3fkWh requested=%sW (%.2f%%C) observed=%sW (%.2f%%C) theoretical_1pctC_step=%.1fW',
@@ -1142,12 +1144,12 @@ class Controller:
             confirm_started=loop.time()
             o,rd=await self.readable(e)
             confirm_elapsed=loop.time()-confirm_started
-            ok=rd and self.match(f,o,d)
+            ok=rd and self.match(f,o,d,exact_rate=exact_rate)
             attempt_elapsed=loop.time()-attempt_started
             LOG.info('Write result: field=%s attempt=%d/%d write=%.3fs confirm_read=%.3fs attempt_total=%.3fs observed=%r desired=%r confirmed=%s%s',
                      f,i,att,write_elapsed,confirm_elapsed,attempt_elapsed,o,d,'yes' if ok else 'no',
                      f' error={write_error}' if write_error else '')
-            if f.endswith('rate'):
+            if f.endswith('rate') and not exact_rate:
                 diag=await self.rate_diagnostics(d,o)
                 if diag:
                     diff=abs((diag['observed_w'] or 0)-(diag['requested_w'] or 0))
@@ -1179,7 +1181,7 @@ class Controller:
         total=loop.time()-ensure_started
         LOG.warning('Write timing: field=%s FAILED total=%.3fs attempts=%d',f,total,att)
         self.err('write',f,'Write not confirmed after retries',80)
-        if self.db.ok:self.db.conn.execute("INSERT INTO pending_writes(field,entity_id,desired,window_end,retry_count,updated_at) VALUES(?,?,?,?,?,?) ON CONFLICT(field) DO UPDATE SET entity_id=excluded.entity_id,desired=excluded.desired,window_end=excluded.window_end,retry_count=excluded.retry_count,updated_at=excluded.updated_at",(f,e,json.dumps(d),iso(wend),att,datetime.now(timezone.utc).isoformat())); self.db.conn.commit()
+        if self.db.ok and not exact_rate:self.db.conn.execute("INSERT INTO pending_writes(field,entity_id,desired,window_end,retry_count,updated_at) VALUES(?,?,?,?,?,?) ON CONFLICT(field) DO UPDATE SET entity_id=excluded.entity_id,desired=excluded.desired,window_end=excluded.window_end,retry_count=excluded.retry_count,updated_at=excluded.updated_at",(f,e,json.dumps(d),iso(wend),att,datetime.now(timezone.utc).isoformat())); self.db.conn.commit()
         return False
     async def safe(self,w,cap=None,hw=None):
         n=self.now(); es=self.export_start(w) if w else n.replace(second=0,microsecond=0); pause=self.pause_plan(w)
@@ -1710,7 +1712,7 @@ class Controller:
             for c in out:self.db.conn.execute('INSERT INTO plan_changes(ts,field,old_value,new_value,reason_code) VALUES(?,?,?,?,?)',(datetime.now(timezone.utc).isoformat(),c['field'],json.dumps(c['old']),json.dumps(c['new']),'forecast_updated'))
             self.db.conn.commit()
         return out
-    async def apply(self,p):
+    async def apply(self,p,forecast=None):
         apply_started=asyncio.get_running_loop().time()
         self.confirmed_writes_this_apply=0
 
@@ -1808,10 +1810,10 @@ class Controller:
             LOG.info('Process timing: sequence=%d phase=plan elapsed=%.3fs',seq,loop.time()-phase)
             if not p:
                 cap,_=await self.num('battery_capacity_entity','battery_capacity',False); hw,_=await self.num('inverter_max_charge_rate_entity','max_charge_rate',False); ok=await self.safe(w,cap,hw); self.health='degraded' if ok else 'error'; await self.publish(); return
+            phase=loop.time(); ok=await self.apply(p, forecast=s)
+            LOG.info('Process timing: sequence=%d phase=apply elapsed=%.3fs success=%s',seq,loop.time()-phase,'yes' if ok else 'no')
             phase=loop.time(); self.changes=self.calc_changes(p)
             LOG.info('Process timing: sequence=%d phase=calc_changes elapsed=%.3fs changes=%d',seq,loop.time()-phase,len(self.changes))
-            phase=loop.time(); ok=await self.apply(p)
-            LOG.info('Process timing: sequence=%d phase=apply elapsed=%.3fs success=%s',seq,loop.time()-phase,'yes' if ok else 'no')
             self.health='ok' if ok and not self.errors else 'degraded'
             if ok:
                 self.last_success=self.now(); self.confirmed={'charge_start':p['charge']['start'],'charge_end':p['charge']['end'],'charge_rate_w':p['charge']['rate_w'],'charge_target_soc':p['charge']['target_soc'],'discharge_start':p['discharge']['start'],'discharge_end':p['discharge']['end'],'discharge_rate_w':p['discharge']['rate_w'],'discharge_target_soc':p['discharge'].get('target_soc')}; self.db.set('confirmed_plan',self.confirmed); self.db.set('status_plan',p)
