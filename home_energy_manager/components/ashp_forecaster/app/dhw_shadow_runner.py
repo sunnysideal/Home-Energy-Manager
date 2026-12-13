@@ -16,6 +16,7 @@ from urllib.parse import quote
 from urllib.request import Request, urlopen
 from zoneinfo import ZoneInfo
 
+from ashp_database import DB_PATH
 from common.forecast_slots import production_slot_start
 from common.mqtt import MQTTPublisher
 from dhw_model import ensure_dhw_model_schema
@@ -23,7 +24,6 @@ from dhw_shadow_forecast import build_shadow_forecast, load_shadow_model, persis
 
 LOG = logging.getLogger("ashp_dhw_shadow")
 HA_API = "http://supervisor/core/api"
-DB_PATH = Path(os.environ.get("ASHP_FORECASTER_DB_PATH", "/data/ashp_forecast.db"))
 OPTIONS_PATH = Path(os.environ.get("OPTIONS_PATH", "/data/options.json"))
 WEEKDAYS = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
 THERMAL_FORECAST_ENTITY = "sensor.ashp_dhw_thermal_forecast_next_48h"

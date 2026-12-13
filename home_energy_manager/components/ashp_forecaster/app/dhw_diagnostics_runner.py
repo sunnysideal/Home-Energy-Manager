@@ -13,6 +13,7 @@ from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
+from ashp_database import DB_PATH
 from common.mqtt import MQTTPublisher
 from dhw_model import ensure_dhw_model_schema
 from dhw_simulator import TankParameters, TankState, usable_energy_kwh
@@ -21,7 +22,6 @@ from dhw_validation import confidence_result, horizon_metrics
 
 LOG = logging.getLogger("ashp_dhw_diagnostics")
 HA_API = "http://supervisor/core/api"
-DB_PATH = Path(os.environ.get("ASHP_FORECASTER_DB_PATH", "/data/ashp_forecast.db"))
 OPTIONS_PATH = Path(os.environ.get("OPTIONS_PATH", "/data/options.json"))
 
 

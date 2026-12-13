@@ -36,6 +36,16 @@ def _ensure_column(db: sqlite3.Connection, table: str, column: str, definition: 
 
 def ensure_dhw_model_schema(db: sqlite3.Connection) -> None:
     """Create/migrate DHW thermal-model tables without modifying legacy forecast data."""
+    metadata_exists = db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='metadata'"
+    ).fetchone()
+    if metadata_exists:
+        version = db.execute(
+            "SELECT value FROM metadata WHERE key='dhw_model_schema_version'"
+        ).fetchone()
+        if version == (str(DHW_MODEL_SCHEMA_VERSION),):
+            return
+
     db.execute(
         """
         CREATE TABLE IF NOT EXISTS metadata (

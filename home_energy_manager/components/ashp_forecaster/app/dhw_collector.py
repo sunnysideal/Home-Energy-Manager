@@ -20,6 +20,7 @@ from urllib.parse import quote
 from urllib.request import Request, urlopen
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from ashp_database import DB_PATH
 from dhw_cycle_learner import learn_cycle_energy, persist_cycle_energy_fit
 from dhw_cycle_tracker import CycleSample, build_cycle
 from dhw_demand_learner import learn_demand_profile, persist_demand_profile
@@ -30,7 +31,6 @@ from dhw_passive_learner import learn_passive_parameters, persist_passive_fit
 
 LOG = logging.getLogger("ashp_dhw_collector")
 HA_API = "http://supervisor/core/api"
-DB_PATH = Path(os.environ.get("ASHP_FORECASTER_DB_PATH", "/data/ashp_forecast.db"))
 OPTIONS_PATH = Path(os.environ.get("OPTIONS_PATH", "/data/options.json"))
 
 
@@ -87,10 +87,6 @@ def _next_boundary(now: datetime, minutes: int) -> datetime:
     if remainder == 0 and now.second == 0 and now.microsecond == 0:
         return now
     return base + timedelta(minutes=(step - remainder if remainder else step))
-
-
-def _ensure_metadata(db: sqlite3.Connection) -> None:
-    db.execute("CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
 
 
 def _metadata_float(db: sqlite3.Connection, key: str) -> float | None:
@@ -294,9 +290,7 @@ def main() -> None:
         raise RuntimeError("SUPERVISOR_TOKEN is not available")
 
     db = sqlite3.connect(DB_PATH, timeout=30)
-    _ensure_metadata(db)
     ensure_dhw_model_schema(db)
-    db.commit()
     timezone_name = _ha_timezone_name(token)
 
     upper = str(cfg.get("dhw_tank_upper_temperature_entity") or cfg.get("dhw_tank_temperature_entity") or "")

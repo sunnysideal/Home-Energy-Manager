@@ -3,11 +3,10 @@
 from __future__ import annotations
 
 import logging
-import os
 import sqlite3
 import time
-from pathlib import Path
 
+from ashp_database import DB_PATH
 from dhw_model import ensure_dhw_model_schema
 from dhw_validation import (
     apply_actual_energy,
@@ -18,7 +17,6 @@ from dhw_validation import (
 )
 
 LOG = logging.getLogger("ashp_dhw_validation")
-DB_PATH = Path(os.environ.get("ASHP_FORECASTER_DB_PATH", "/data/ashp_forecast.db"))
 
 
 def _fit_text(value: float | None, unit: str) -> str:
