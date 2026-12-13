@@ -15,11 +15,12 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, quote
 from urllib.request import Request, urlopen
 from zoneinfo import ZoneInfo
+
+from ashp_database import DB_PATH
 from common.mqtt import MQTTPublisher
 
 LOG = logging.getLogger("ashp_forecast")
 HA_API = "http://supervisor/core/api"
-DB_PATH = Path(os.environ.get("ASHP_FORECASTER_DB_PATH", "/data/ashp_forecast.db"))
 OPTIONS_PATH = Path(os.environ.get("OPTIONS_PATH", "/data/options.json"))
 
 

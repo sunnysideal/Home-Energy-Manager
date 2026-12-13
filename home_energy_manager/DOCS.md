@@ -374,9 +374,10 @@ For low calibration in `minimise_export`, the controller prefers natural househo
 - Check **Developer Tools → States** for the entity IDs.
 - Restart the app after correcting configuration.
 
-If `sensor.ashp_forecast_health` reports `ashp_database_locked`, the heat pump
-forecaster is waiting for its database to become available. It retries
-automatically while the rest of the app continues running.
+If the app log reports `database locked during preparation` or
+`sensor.ashp_forecast_health` reports `ashp_database_locked`, heat pump and hot
+water forecasts may be stale or unavailable. The app retries automatically
+while the other components continue running.
 
 ## ASHP CH forecast is zero or implausible
 

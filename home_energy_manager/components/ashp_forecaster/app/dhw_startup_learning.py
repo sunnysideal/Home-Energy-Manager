@@ -15,6 +15,7 @@ import sqlite3
 import time
 from pathlib import Path
 
+from ashp_database import DB_PATH
 from dhw_cycle_learner import learn_cycle_energy, persist_cycle_energy_fit
 from dhw_demand_learner import learn_demand_profile, persist_demand_profile
 from dhw_efficiency_learner import (
@@ -25,7 +26,6 @@ from dhw_efficiency_learner import (
 from dhw_passive_learner import learn_passive_parameters, persist_passive_fit
 
 LOG = logging.getLogger("ashp_dhw_collector")
-DB_PATH = Path(os.environ.get("ASHP_FORECASTER_DB_PATH", "/data/ashp_forecast.db"))
 OPTIONS_PATH = Path(os.environ.get("OPTIONS_PATH", "/data/options.json"))
 
 

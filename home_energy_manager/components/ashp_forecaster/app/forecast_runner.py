@@ -16,6 +16,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import main as legacy
 from active_dd_training import build_training as build_active_dd_training
+from ashp_database import DB_STARTUP_RETRY_SECONDS, is_database_locked
 from ch_schedule import capture as capture_ch_schedule, publish_models as publish_ch_models
 from common.forecast_slots import production_slot_start
 from ch_forecast_validation import (
@@ -41,7 +42,6 @@ WEATHER_SCORE_ENTITY = "sensor.ashp_weather_raw_mae"
 CH_SCORE_ENTITY = "sensor.ashp_ch_forecast_mae"
 THERMAL_REFRESH_WAIT_SECONDS = 8.0
 THERMAL_REFRESH_POLL_SECONDS = 0.25
-DB_STARTUP_RETRY_SECONDS = 5.0
 
 
 class DHWProductionUnavailable(RuntimeError):
@@ -579,9 +579,7 @@ def _open_forecast_store(client: HorizonHAClient) -> legacy.Store:
         except sqlite3.Error as exc:
             if store is not None:
                 store.db.close()
-            # The low byte identifies the primary result code for extended SQLite errors.
-            primary_code = getattr(exc, "sqlite_errorcode", 0) & 0xFF
-            if primary_code not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+            if not is_database_locked(exc):
                 raise
             LOG.warning(
                 "ASHP forecast database is locked during startup; retrying in %g seconds",
