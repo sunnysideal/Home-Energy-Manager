@@ -1,5 +1,7 @@
 import importlib.util
+import sqlite3
 import sys
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -56,6 +58,41 @@ def test_timezone_lookup_falls_back_to_addon_timezone_when_ha_config_fails(monke
 def test_invalid_addon_timezone_falls_back_to_utc(monkeypatch):
     monkeypatch.setenv("TZ", "Not/A-Timezone")
     assert runner._fallback_timezone_name() == "UTC"
+
+
+def test_startup_recovers_when_another_connection_releases_the_forecast_database(tmp_path, monkeypatch):
+    db_path = tmp_path / "ashp.db"
+    with closing(legacy.Store(db_path).db) as db, db:
+        db.execute("INSERT INTO daily_training VALUES ('2026-12-12', 3, 5, 12, 1, '2026-12-13')")
+
+    monkeypatch.setattr(legacy, "DB_PATH", db_path)
+    connect = sqlite3.connect
+    monkeypatch.setattr(sqlite3, "connect", lambda path: connect(path, timeout=0))
+    health = []
+    client = SimpleNamespace(set_sensor=lambda entity, state, attrs: health.append((state, attrs["reason"])))
+    with closing(connect(db_path)) as writer:
+        writer.execute("BEGIN EXCLUSIVE")
+
+        def release_database(delay):
+            assert delay == runner.DB_STARTUP_RETRY_SECONDS
+            assert writer.in_transaction
+            writer.commit()
+
+        monkeypatch.setattr(runner.time, "sleep", release_database)
+        with closing(runner._open_forecast_store(client).db) as db:
+            assert db.execute("SELECT ch_kwh FROM daily_training").fetchone() == (5.0,)
+            assert db.execute("SELECT COUNT(*) FROM weather_forecast_observations").fetchone() == (0,)
+            assert db.execute("SELECT COUNT(*) FROM ch_forecast_observations").fetchone() == (0,)
+    assert health == [("degraded", "ashp_database_locked")]
+
+
+def test_startup_still_raises_database_errors_other_than_lock_contention(tmp_path, monkeypatch):
+    db_path = tmp_path / "ashp.db"
+    db_path.write_text("invalid database", encoding="utf-8")
+    monkeypatch.setattr(legacy, "DB_PATH", db_path)
+    with pytest.raises(sqlite3.DatabaseError) as error:
+        runner._open_forecast_store(None)
+    assert error.value.sqlite_errorcode == sqlite3.SQLITE_NOTADB
 
 
 def test_dhw_selector_waits_for_fresh_thermal_horizon(monkeypatch):
