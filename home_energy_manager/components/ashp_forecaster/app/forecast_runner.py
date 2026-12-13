@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 import os
+import sqlite3
 import time
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -40,6 +41,7 @@ WEATHER_SCORE_ENTITY = "sensor.ashp_weather_raw_mae"
 CH_SCORE_ENTITY = "sensor.ashp_ch_forecast_mae"
 THERMAL_REFRESH_WAIT_SECONDS = 8.0
 THERMAL_REFRESH_POLL_SECONDS = 0.25
+DB_STARTUP_RETRY_SECONDS = 5.0
 
 
 class DHWProductionUnavailable(RuntimeError):
@@ -567,6 +569,32 @@ def _complete_weather_observations(client: HorizonHAClient, store: legacy.Store,
     _publish_weather_scores(client, store, cfg, tz)
 
 
+def _open_forecast_store(client: HorizonHAClient) -> legacy.Store:
+    while True:
+        store = None
+        try:
+            store = legacy.Store(legacy.DB_PATH)
+            ensure_schema(store.db)
+            ensure_ch_validation_schema(store.db)
+        except sqlite3.Error as exc:
+            if store is not None:
+                store.db.close()
+            # The low byte identifies the primary result code for extended SQLite errors.
+            primary_code = getattr(exc, "sqlite_errorcode", 0) & 0xFF
+            if primary_code not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                raise
+            LOG.warning(
+                "ASHP forecast database is locked during startup; retrying in %g seconds",
+                DB_STARTUP_RETRY_SECONDS,
+            )
+            _publish_health(
+                client, "degraded", ch_status="unavailable", dhw_status="unknown", reason="ashp_database_locked",
+            )
+            time.sleep(DB_STARTUP_RETRY_SECONDS)
+        else:
+            return store
+
+
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     cfg = legacy.Config.load()
@@ -575,9 +603,7 @@ def main() -> None:
     timezone_name = _timezone_name(client)
     client.tz = ZoneInfo(timezone_name)
     tz = client.tz
-    store = legacy.Store(legacy.DB_PATH)
-    ensure_schema(store.db)
-    ensure_ch_validation_schema(store.db)
+    store = _open_forecast_store(client)
     client.weather_observation_db = store.db
     client.ch_validation_db = store.db
     client.ch_forecast_interval_minutes = cfg.forecast_interval_minutes

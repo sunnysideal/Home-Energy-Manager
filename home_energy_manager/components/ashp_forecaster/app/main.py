@@ -168,6 +168,13 @@ class HAClient:
 class Store:
     def __init__(self, path: Path):
         self.db = sqlite3.connect(path)
+        try:
+            self._initialize_schema()
+        except sqlite3.Error:
+            self.db.close()
+            raise
+
+    def _initialize_schema(self) -> None:
         # Keep the daily summary for diagnostics/backwards compatibility, but the
         # model itself is trained from 30-minute observations.
         self.db.execute("""
