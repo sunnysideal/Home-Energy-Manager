@@ -65,6 +65,32 @@ def simulate(at, capacity_stored=5.0, hours=0.5, free=None, batt=None, axle=None
 
 
 class FreeChargeForecastTest(unittest.TestCase):
+    def test_confirmed_zero_windows_respect_manual_prices_and_regular_cutoff(self):
+        middle = START + timedelta(minutes=30)
+        confirmed = [{"start": START, "end": END, "rate_p": 0}]
+        result = module.confirmed_zero_import_windows(
+            confirmed, [period(middle, END, rate=12), period(END, END + timedelta(hours=1))],
+            NOW, END + timedelta(hours=2), [(NOW, START + timedelta(minutes=15))],
+        )
+        self.assertEqual(result, [
+            period(START + timedelta(minutes=15), middle),
+            period(END, END + timedelta(hours=1)),
+        ])
+
+    def test_conflicting_supplier_rates_do_not_create_a_zero_slot(self):
+        self.assertEqual(module.confirmed_zero_import_windows(
+            [{"start": START, "end": END, "rate_p": rate} for rate in (0, 20)],
+            [], NOW, END,
+        ), [])
+
+    def test_current_zero_slot_keeps_its_original_start_on_refresh(self):
+        middle = START + timedelta(minutes=30)
+        result = module.confirmed_zero_import_windows(
+            [{"start": a, "end": b, "rate_p": 0} for a, b in ((START, middle), (middle, END))],
+            [], middle, END,
+        )
+        self.assertEqual(result, [period()])
+
     def test_adjacent_windows_merge_and_nonzero_is_excluded(self):
         segments = windows([
             period(START, START + timedelta(minutes=30)),

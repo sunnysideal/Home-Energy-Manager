@@ -3,11 +3,15 @@
 The legacy planner remains a compatibility oracle while Phase 5 separates its
 observable policy deltas into ordered plan overlays. The underlying base mode
 plan is calculated with event sources masked, then Power Down, Axle and EV Smart
-Charging are layered in that order. No stage writes Home Assistant.
+Charging are layered in that order. The free-electricity decision uses the final
+event plan, after restoring the user's configured overnight floor. No stage
+writes Home Assistant.
 """
 from contextlib import asynccontextmanager
 from copy import deepcopy
 import legacy_minimise_export_runtime as legacy_runtime
+from controller_free_electricity import apply_free_electricity, defer_minimise_export_charge
+from controller_minimise_offpeak import coordinate_minimise_offpeak
 from controller_overlay_pipeline import apply_snapshot_overlay,note_overlay,validate_overlay_order
 from minimise_export_headroom import highest_soc_without_avoidable_export
 core=legacy_runtime.core
@@ -106,5 +110,7 @@ async def _plan_with_explicit_overlays(self,forecast,soc,window,fallback=False):
             minimise.update(solar_diag);minimise['required_target_soc']=final_target;minimise['strategy']='avoid_peak_import_and_preserve_pv_headroom'
         if not validate_overlay_order(plan):raise RuntimeError('Controller overlay order invariant violated')
         plan['overlay_pipeline']['order']=['power_down','axle','ev_smart_charging'];plan['overlay_pipeline']['strategy']='base_plan_then_ordered_overlays'
-        return plan
+    if await defer_minimise_export_charge(self, forecast, plan, window):
+        plan = await coordinate_minimise_offpeak(self, forecast, plan, window)
+    return await apply_free_electricity(self, forecast, plan, window)
 core.Controller.plan=_plan_with_explicit_overlays

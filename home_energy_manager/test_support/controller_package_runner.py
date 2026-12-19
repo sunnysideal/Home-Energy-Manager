@@ -75,7 +75,8 @@ def forecast(now, entities, natural_soc=4, complete=True):
     start = BASE
     rows = []
     while start < limit:
-        rows.append({"start": instant(start), "soc": no_slots_soc(start, natural_soc),
+        rows.append({"start": instant(start), "end": instant(start + timedelta(minutes=30)),
+                     "soc": no_slots_soc(start, natural_soc),
                      "load_kwh": .125, "pv_kwh": 0.0, "battery_kwh": .125,
                      "import_rate_p": 6.99 if CHEAP_START <= start < CHEAP_END else 31.12})
         start += timedelta(minutes=30)
@@ -203,6 +204,15 @@ async def run(data):
         source["attributes"]["manual_import_overrides"] = [
             {"start": instant(BASE), "end": instant(BASE + timedelta(hours=1)), "rate_p": 0}
         ]
+    if data.get("supplier_free_period"):
+        free_start = CHEAP_END + timedelta(hours=2)
+        free_end = CHEAP_END + timedelta(hours=10)
+        free = {"start": instant(free_start), "end": instant(free_end), "rate_p": 0}
+        source["attributes"].update(
+            confirmed_zero_import_windows=[free],
+            projected_free_charge_windows=[free],
+            battery_efficiency={"charge": .95, "discharge": .95},
+        )
     if data.get("forecast_next_offpeak"):
         source["attributes"]["offpeak"] = {
             "start": instant(CHEAP_START + timedelta(days=1)),

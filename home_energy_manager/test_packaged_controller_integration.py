@@ -85,6 +85,33 @@ def assert_no_unauthorised_target_write(result):
     assert fields(result)["discharge_slot_1_target"] == 4
 
 
+def test_supplier_free_period_defers_overnight_charge_and_arms_at_the_free_slot(simulate):
+    overnight = simulate("normal", supplier_free_period=True)
+    plan = overnight["plan"]
+    assert plan["charge"]["target_soc"] == 25, plan["minimise_export"].get("free_period_deferral")
+    assert plan["minimise_export"]["free_period_deferral"]["normal_target_soc"] == 100
+    assert fields(overnight)["charge_slot_1_end"] == "06:00:00"
+    assert_no_unauthorised_target_write(overnight)
+
+    # 14:00 the previous day to 07:45, the next day's free-slot arming time.
+    daytime = simulate("normal", supplier_free_period=True, clock_minutes=17 * 60 + 45,
+                       forecast_next_offpeak=True)
+    assert daytime["plan"]["charge"]["kind"] == "free_electricity"
+    assert fields(daytime)["charge_slot_1_start"] == "08:00:00"
+    assert fields(daytime)["charge_slot_1_end"] == "16:00:00"
+    assert_no_unauthorised_target_write(daytime)
+
+
+def test_supplier_free_period_does_not_retime_an_active_overnight_charge(simulate):
+    result = simulate("normal", supplier_free_period=True, existing_active_charge=True,
+                      clock_minutes=14 * 60)
+    assert result["plan"]["charge"]["target_soc"] == 25
+    assert result["charge_after"] == {
+        "start": "01:47:00", "end": "06:00:00", "rate": "3991", "pause_mode": "Disabled",
+    }
+    assert_no_unauthorised_target_write(result)
+
+
 def assert_recharge_sequence(result, *, natural):
     plan = result["plan"]
     assert plan is not None

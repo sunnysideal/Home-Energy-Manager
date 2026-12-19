@@ -772,6 +772,50 @@ def apply_manual_import_overrides(rates: list[dict[str, Any]], windows: list[dic
 
 
 
+def confirmed_zero_import_windows(supplier_rates, overrides, now, horizon_end, regular_blocks=()):
+    """Publish exact effective zero-price intervals, never projected tariff rates."""
+    start, end = (at.astimezone(timezone.utc) for at in (now, horizon_end))
+    supplier = [
+        {**row, "start": row["start"].astimezone(timezone.utc),
+         "end": row["end"].astimezone(timezone.utc)}
+        for row in supplier_rates
+        if row["start"].utcoffset() is not None and row["end"].utcoffset() is not None
+    ]
+    try:
+        if not isinstance(overrides, list):
+            return []
+        edges = [parse_dt(row[key]).astimezone(timezone.utc)
+                 for row in overrides for key in ("start", "end")]
+        manual = apply_manual_import_overrides(
+            [{"start": min([start, *edges]), "end": max([end, *edges]), "rate_p": None}],
+            overrides,
+        )
+        effective = apply_manual_import_overrides(supplier, overrides)
+    except (ValueError, TypeError, AttributeError, KeyError):
+        return []
+    # Include manual free periods even where the supplier hasn't published data.
+    effective.extend(row for row in manual if row["rate_p"] is not None)
+    boundaries = sorted({row[key].astimezone(timezone.utc)
+                         for row in effective for key in ("start", "end")})
+    windows = []
+    for a, b in zip(boundaries, boundaries[1:]):
+        prices = {row["rate_p"] for row in effective
+                  if row["start"].astimezone(timezone.utc) <= a < row["end"].astimezone(timezone.utc)}
+        if prices != {0.0}:
+            continue
+        if windows and windows[-1]["end"] == a:
+            windows[-1]["end"] = b
+        else:
+            windows.append({"start": a, "end": b, "rate_p": 0.0})
+    for x, y in regular_blocks:
+        x, y = x.astimezone(timezone.utc), y.astimezone(timezone.utc)
+        windows = [{"start": a, "end": b, "rate_p": 0.0} for row in windows
+                   for a, b in ((row["start"], min(row["end"], x)),
+                                (max(row["start"], y), row["end"])) if a < b]
+    return [{**row, "start": row["start"].isoformat(), "end": row["end"].isoformat()}
+            for row in windows if row["end"] > start and row["start"] < end]
+
+
 def projected_free_charge_windows(
     overrides: list[dict[str, Any]], now: datetime, horizon_end: datetime,
     controller_state: dict[str, Any] | None,
@@ -1696,7 +1740,8 @@ def make_forecast(client: HAClient, store: Store, cfg: Config, now: datetime) ->
     import_next_day = client.state_optional(t["import_next_day_rates"])
     export_current_day = client.state_optional(t["export_current_day_rates"])
     export_next_day = client.state_optional(t["export_next_day_rates"])
-    import_rates = parse_rates(import_current_day) + parse_rates(import_next_day)
+    published_import_rates = parse_rates(import_current_day) + parse_rates(import_next_day)
+    import_rates = list(published_import_rates)
     export_rates = parse_rates(export_current_day) + parse_rates(export_next_day)
     tariff_fallback = False
     if not import_rates:
@@ -1765,13 +1810,18 @@ def make_forecast(client: HAClient, store: Store, cfg: Config, now: datetime) ->
 
     overnight_blocks = find_overnight_blocks(supplier_import_rates, tz)
     overnight_blocks.sort(key=lambda x: x[0])
+    controller_status = client.state_optional("sensor.home_energy_controller")
+    controller_attrs = (controller_status or {}).get("attributes") or {}
+    minimise_export = controller_attrs.get("operation_mode") == "minimise_export"
     try:
         candidate = select_controller_offpeak(supplier_import_rates, now, tz)
     except HAError as exc:
         candidate = None
         LOG.warning("Regular tariff candidate unavailable: %s", exc)
     selected_offpeak, regular_reason = tariff_calendar.stable_regular_offpeak(
-        store, supplier_import_rates, now, tz, candidate)
+        store, supplier_import_rates, now, tz, candidate,
+        published_rates=published_import_rates if minimise_export else (),
+    )
     cheap_rate_p = (selected_offpeak[2] if selected_offpeak else
                     min((r["rate_p"] for r in supplier_import_rates), default=None))
     if selected_offpeak:
@@ -1821,13 +1871,19 @@ def make_forecast(client: HAClient, store: Store, cfg: Config, now: datetime) ->
         except (KeyError, TypeError, ValueError):
             reasons.append("Axle Export event has invalid dates: physical forecast overlay skipped")
 
-    controller_status = client.state_optional("sensor.home_energy_controller")
     confirmed_ev = bool(active_entity and bool_state(client.state_optional(active_entity)))
     protected_regular = [(bs, be) for bs, be, _rate in overnight_blocks]
     if selected_offpeak:
         protected_regular.append((selected_offpeak[0], selected_offpeak[1]))
+    recurring_windows = tariff_calendar.regular_clock_windows(store, now, tz)
+    if not recurring_windows and selected_offpeak:
+        recurring_windows = [(selected_offpeak[0], selected_offpeak[1])]
+    zero_import_windows = confirmed_zero_import_windows(
+        published_import_rates, override_windows, now, horizon_end, recurring_windows
+    )
     free_charge_windows = projected_free_charge_windows(
-        override_windows, now, horizon_end, controller_status, protected_regular,
+        zero_import_windows if minimise_export else override_windows,
+        now, horizon_end, controller_status, recurring_windows if minimise_export else protected_regular,
         axle_event=axle_event, confirmed_ev=confirmed_ev,
     )
     if free_charge_windows:
@@ -1918,6 +1974,7 @@ def make_forecast(client: HAClient, store: Store, cfg: Config, now: datetime) ->
         no_export_income = no_exp * er if er is not None else 0.0
         no_out = {
             "start": s.isoformat(),
+            "end": e.isoformat(),
             "baseline_kwh": round(base, 2), "ch_kwh": round(ch, 2), "dhw_kwh": round(dhw, 2),
             "ev_kwh": round(ev_kwh, 2),
             "load_kwh": round(base + ch + dhw, 2), "pv_kwh": round(pv, 2),
@@ -2112,6 +2169,8 @@ def make_forecast(client: HAClient, store: Store, cfg: Config, now: datetime) ->
         },
         "tomorrow": {**tomorrow_fc, **tomorrow_ext},
         "manual_import_overrides": override_windows,
+        "confirmed_zero_import_windows": zero_import_windows,
+        "battery_efficiency": {"charge": charge_eff, "discharge": discharge_eff},
         "projected_free_charge_windows": [
             {"start": a.isoformat(), "end": b.isoformat()} for a, b in free_charge_windows
         ],

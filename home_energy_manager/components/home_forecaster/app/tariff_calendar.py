@@ -118,12 +118,26 @@ def project_next_local_day(rates, source_day, tz, regular_profile=None):
                        else "projected_local_calendar")
 
 
-def covers_window(rates, start, end, expected_rate):
+def covers_window(rates, start, end, expected_rate, *, allow_zero=False):
     """Reject gaps, overlaps with other prices, or a synthetic short block."""
     cursor = start.astimezone(UTC)
     stop = end.astimezone(UTC)
     if cursor >= stop or (stop - cursor) > timedelta(hours=10):
         return False
+    if allow_zero:
+        # Supplier promotions may cut through the normal half-hour rows.
+        # Validate exact boundaries so a conflicting rate cannot be hidden
+        # inside a longer row.
+        windows = [(r["start"].astimezone(UTC), r["end"].astimezone(UTC), float(r["rate_p"]))
+                   for r in rates]
+        edges = sorted({cursor, stop, *(at for a, b, _ in windows for at in (a, b)
+                                       if cursor < at < stop)})
+        for a, b in zip(edges, edges[1:]):
+            prices = {price for start_at, end_at, price in windows if start_at <= a and end_at >= b}
+            if not prices or (prices != {0.0} and
+                              any(abs(price - expected_rate) > EPS for price in prices)):
+                return False
+        return True
     while cursor < stop:
         next_time = min(stop, cursor + HALF_HOUR)
         matches = [r for r in rates if r["start"].astimezone(UTC) <= cursor
@@ -204,7 +218,20 @@ def _profile_window(profile, day, tz):
     return start, end, float(profile["rate_p"])
 
 
-def stable_regular_offpeak(store, rates, now, tz, candidate):
+def regular_clock_windows(store, now, tz):
+    """Regular clock boundaries to keep one-off charging outside the overnight slot."""
+    profile = saved_regular_profile(store)
+    if profile is None:
+        return []
+    day = now.astimezone(tz).date()
+    try:
+        return [_profile_window(profile, day + timedelta(days=offset), tz)[:2]
+                for offset in (-1, 0, 1)]
+    except (KeyError, ValueError, TypeError):
+        return []
+
+
+def stable_regular_offpeak(store, rates, now, tz, candidate, *, published_rates=()):
     """Keep a validated recurring supplier boundary separate from EV discounts.
 
     The first fully covered regular block establishes the daily clock profile.
@@ -253,7 +280,8 @@ def stable_regular_offpeak(store, rates, now, tz, candidate):
         start, end, rate = _profile_window(profile, local_day + timedelta(days=offset), tz)
         if end.astimezone(UTC) <= now.astimezone(UTC):
             continue
-        if covers_window(rates, start, end, rate):
+        if (covers_window(rates, start, end, rate) or
+                (published_rates and covers_window(published_rates, start, end, rate, allow_zero=True))):
             possible.append((start, end, rate))
     if not possible:
         return None, "regular_profile_tariff_coverage_unavailable"

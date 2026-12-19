@@ -2281,7 +2281,9 @@ async def main():
         while True:
             try:
                 forecast = await ha.state(forecast_entity)
-                key = free_event_watch_key(forecast, c.now())
+                key = free_event_watch_key(
+                    forecast, c.now(), include_supplier=c.operation_mode() == 'minimise_export'
+                )
                 if key != last_key:
                     LOG.info('Free electricity boundary: previous=%s current=%s; replanning', last_key, key)
                     await enqueue_current(True)

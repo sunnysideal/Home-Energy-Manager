@@ -82,6 +82,22 @@ def test_future_projection_drops_0630_and_0730_discounts():
                    if row["start"].astimezone(TZ).hour < 6)
 
 
+def test_published_free_price_inside_overnight_keeps_the_regular_cutoff():
+    day = date(2026, 11, 6)
+    store = Store()
+    store.meta_set(calendar.REGULAR_PROFILE_KEY, json.dumps(
+        {"start_minute": 23 * 60, "end_minute": 6 * 60, "rate_p": 6.66}
+    ))
+    rows = source_rates(day - timedelta(days=1)) + source_rates(day)
+    for row in rows:
+        if local(day, 5, 30) <= row["start"] < local(day, 8):
+            row["rate_p"] = 0
+    now = local(day, 2)
+    assert calendar.stable_regular_offpeak(store, rows, now, TZ, None)[0] is None
+    selected, _ = calendar.stable_regular_offpeak(store, rows, now, TZ, None, published_rates=rows)
+    assert selected == (local(day - timedelta(days=1), 23), local(day, 6), 6.66)
+
+
 @pytest.mark.parametrize("start_day", [date(2026, 10, 24), date(2027, 3, 27)])
 def test_saved_recurring_window_retains_dst_real_duration(start_day):
     profile = {"start_minute": 1380, "end_minute": 360, "rate_p": 6.66}

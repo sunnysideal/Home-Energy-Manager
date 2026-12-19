@@ -8,7 +8,7 @@ from zoneinfo import ZoneInfo
 import pytest
 
 from components.controller.controller_free_electricity import (
-    apply_free_electricity, free_event_watch_key, free_windows,
+    apply_free_electricity, defer_minimise_export_charge, free_event_watch_key, free_windows,
 )
 from components.controller.controller_plan_applier import desired_inverter_fields
 
@@ -55,6 +55,7 @@ class FakeController:
         self.ha = FakeHA(values)
         self.db = FakeDB(previous)
         self.max_rate = max_rate
+        self.charge_cap = 100
         self.c = {
             'charge_slot_1_start_entity': 'cs',
             'charge_slot_1_end_entity': 'ce',
@@ -98,8 +99,10 @@ class FakeController:
 
     async def num(self, entity, *_):
         return {'inverter_max_charge_rate_entity': self.max_rate,
+                'inverter_max_discharge_rate_entity': 6000,
                 'battery_capacity_entity': 13.5,
-                'battery_reserve_entity': 4}.get(entity), True
+                'battery_reserve_entity': 4,
+                'charge_slot_1_target_entity': self.charge_cap}.get(entity), True
 
     async def live_soc(self):
         return 60
@@ -133,6 +136,81 @@ def apply(controller, periods=None, plan=None):
         controller, periods if periods is not None else forecast(period()),
         deepcopy(plan or basic_plan()), REGULAR
     ))
+
+
+def overnight_forecast(*windows):
+    start = REGULAR['end']
+    end = REGULAR['start'] + timedelta(days=1)
+    rows = [
+        {'start': (start + timedelta(hours=hour)).isoformat(),
+         'end': (start + timedelta(hours=hour + 1)).isoformat(),
+         'load_kwh': 0.5, 'pv_kwh': 0.0}
+        for hour in range((end - start) // timedelta(hours=1))
+    ]
+    return {'attributes': {
+        'confirmed_zero_import_windows': list(windows),
+        'projected_free_charge_windows': list(windows),
+        'battery_efficiency': {'charge': 0.95, 'discharge': 0.95},
+        'forecast_no_slots': rows,
+    }}
+
+
+def defer(state, controller=None, plan=None, overnight=REGULAR):
+    plan = plan or basic_plan()
+    asyncio.run(defer_minimise_export_charge(controller or FakeController(), state, plan, overnight))
+    return plan
+
+
+def test_long_free_window_only_charges_overnight_for_the_morning_gap():
+    six = REGULAR['end']
+    state = overnight_forecast(period(six + timedelta(hours=2), six + timedelta(hours=10)))
+    # 20% buffer plus 1 kWh of household demand at 95% discharge efficiency.
+    plan = defer(state)
+    assert plan['charge']['target_soc'] == 28
+    assert plan['minimise_export']['free_period_deferral']['normal_target_soc'] == 100
+
+
+def test_short_and_separate_free_slots_can_partially_replace_overnight_charge():
+    six = REGULAR['end']
+    first = period(six + timedelta(hours=2), six + timedelta(hours=2, minutes=20))
+    second = period(six + timedelta(hours=6), six + timedelta(hours=6, minutes=10))
+    one = defer(overnight_forecast(first))['charge']['target_soc']
+    two = defer(overnight_forecast(first, second))['charge']['target_soc']
+    assert 28 < two < one < 100
+
+
+@pytest.mark.parametrize('blocker', ['gap', 'target', 'calibration', 'axle', 'projection', 'mode'])
+def test_overnight_deferral_keeps_normal_target_when_assumptions_fail(blocker):
+    six = REGULAR['end']
+    state = overnight_forecast(period(six + timedelta(hours=2), six + timedelta(hours=10)))
+    plan = basic_plan()
+    controller = FakeController()
+    if blocker == 'gap':
+        state['attributes']['forecast_no_slots'].pop(2)
+    elif blocker == 'target':
+        controller.charge_cap = 25
+    elif blocker == 'calibration':
+        plan['calibration']['state'] = 'pending_deep_low'
+    elif blocker == 'axle':
+        plan['axle'].update(action='ready', event_start=(six + timedelta(hours=11)).isoformat(),
+                            event_end=(six + timedelta(hours=12)).isoformat())
+    elif blocker == 'projection':
+        state['attributes']['projected_free_charge_windows'] = []
+    else:
+        controller.operation_mode = lambda: 'maximise_export'
+    assert defer(state, controller, plan)['charge']['target_soc'] == 100
+
+
+def test_supplier_slot_arms_only_in_minimise_export_and_later_edits_change_watch_key():
+    state = overnight_forecast(period())
+    controller = FakeController()
+    assert apply(controller, state)['charge']['kind'] == 'free_electricity'
+    controller.operation_mode = lambda: 'export_generated'
+    assert apply(controller, state)['charge']['kind'] == 'regular'
+    later = period(START + timedelta(hours=2), END + timedelta(hours=2))
+    assert free_event_watch_key(state, controller.now(), include_supplier=True) != (
+        free_event_watch_key(overnight_forecast(period(), later), controller.now(), include_supplier=True)
+    )
 
 
 def test_adjacent_half_hours_merged_and_not_extended():
