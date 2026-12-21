@@ -32,6 +32,7 @@ from controller_battery import (
     charge_minutes as _charge_minutes, choose_rate as _choose_rate,
     refresh_forecaster_model as _refresh_forecaster_model,
 )
+from controller_overnight_feedback import OvernightChargeFeedback
 from controller_tariff import (
     offpeak_from_forecast as _offpeak_from_forecast, persist_offpeak as _persist_offpeak,
     fallback_offpeak as _fallback_offpeak, current_active_offpeak as _current_active_offpeak,
@@ -42,7 +43,7 @@ from controller_legacy_core import *  # noqa: F401,F403
 _legacy.VERSION = os.environ.get('HOME_ENERGY_MANAGER_VERSION', _legacy.VERSION).strip() or _legacy.VERSION
 VERSION = _legacy.VERSION
 
-class Controller(_legacy.Controller):
+class Controller(_legacy.Controller, OvernightChargeFeedback):
     """Controller composed from the staged behaviour-preserving extractions."""
     LOG = _legacy.LOG
     def discover_from_forecast(self, state): return _discover_from_forecast(self, state)
@@ -60,10 +61,10 @@ class Controller(_legacy.Controller):
     def forecast_battery_kwh_between(self,state,start,end,attr='forecast_no_slots'):return _forecast_battery_kwh_between(self,state,start,end,attr)
     def planned_discharge_soc_adjustment(self,state,ds,de,rate_w,cap,reserve):return _planned_discharge_soc_adjustment(self,state,ds,de,rate_w,cap,reserve)
     def projected_charge_start_soc(self,state,when,adjust,reserve):return _projected_charge_start_soc(self,state,when,adjust,reserve)
-    def latest_charge_start_for_rate(self,state,window,target,rate,cap,reserve,adjust,earliest=None):return _latest_charge_start_for_rate(self,state,window,target,rate,cap,reserve,adjust,earliest)
-    def choose_rate_and_start(self,state,window,target,cap,reserve,adjust,hw,earliest=None,*,rates=()):return _choose_rate_and_start(self,state,window,target,cap,reserve,adjust,hw,earliest,rates=rates)
+    def latest_charge_start_for_rate(self,state,window,target,rate,cap,reserve,adjust,earliest=None,extra_minutes=0):return _latest_charge_start_for_rate(self,state,window,target,rate,cap,reserve,adjust,earliest,extra_minutes)
+    def choose_rate_and_start(self,state,window,target,cap,reserve,adjust,hw,earliest=None,*,rates=(),extra_minutes=0):return _choose_rate_and_start(self,state,window,target,cap,reserve,adjust,hw,earliest,rates=rates,extra_minutes=extra_minutes)
     def charge_minutes(self,soc,target,rate,cap):return _charge_minutes(self,soc,target,rate,cap)
-    def choose_rate(self,soc,target,cap,window,hw,*,rates=()):return _choose_rate(self,soc,target,cap,window,hw,rates=rates)
+    def choose_rate(self,soc,target,cap,window,hw,*,rates=(),extra_minutes=0):return _choose_rate(self,soc,target,cap,window,hw,rates=rates,extra_minutes=extra_minutes)
     def offpeak_from_forecast(self,state):return _offpeak_from_forecast(self,state)
     def persist_offpeak(self,window):return _persist_offpeak(self,window)
     def fallback_offpeak(self):return _fallback_offpeak(self)

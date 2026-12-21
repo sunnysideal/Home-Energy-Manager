@@ -50,3 +50,19 @@ def test_latest_charge_start_uses_extra_autumn_hour():
     # Charge can start after the repeated hour, approaching the 06:00 deadline.
     assert result.astimezone(UTC)>datetime(2026,10,25,3,tzinfo=UTC)
     assert result.astimezone(UTC)<end.astimezone(UTC)
+
+def test_one_minute_feedback_moves_regular_charge_start_one_minute_earlier():
+    start=datetime(2026,10,24,23,tzinfo=TZ)
+    end=datetime(2026,10,25,6,tzinfo=TZ)
+    c=stub()
+    rows=[{"start":(start.astimezone(UTC)+timedelta(minutes=i*30)).astimezone(TZ).isoformat(),
+           "soc":50.0} for i in range(17)]
+    forecast={"attributes":{"forecast_no_slots":rows}}
+    base,_,ok=latest_charge_start_for_rate(
+        c,forecast,{"start":start,"end":end},75,3000,12,4,0
+    )
+    adjusted,_,adjusted_ok=latest_charge_start_for_rate(
+        c,forecast,{"start":start,"end":end},75,3000,12,4,0,extra_minutes=1
+    )
+    assert ok and adjusted_ok
+    assert base.astimezone(UTC)-adjusted.astimezone(UTC)==timedelta(minutes=1)

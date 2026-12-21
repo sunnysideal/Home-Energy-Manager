@@ -120,13 +120,13 @@ def charge_minutes(c,soc,target,rate,cap):
     return forecaster_charge_minutes(soc,target,rate,cap,attrs)
 
 
-def latest_charge_start_for_rate(c,s,w,target,rate,cap,reserve,adjust,earliest=None):
+def latest_charge_start_for_rate(c,s,w,target,rate,cap,reserve,adjust,earliest=None,extra_minutes=0):
     margin=float(c.c.get('charge_safety_margin_minutes',10)); lo=max(w['start'],earliest or w['start'],key=lambda dt:dt.astimezone(timezone.utc)); hi=w['end']
     if hi.astimezone(timezone.utc)<=lo.astimezone(timezone.utc):return lo,projected_charge_start_soc(c,s,lo,adjust,reserve),False
     def feasible(at):
         soc=projected_charge_start_soc(c,s,at,adjust,reserve)
         if soc is None:return False,None
-        return charge_minutes(c,soc,target,rate,cap)+margin<=(w['end'].astimezone(timezone.utc)-at.astimezone(timezone.utc)).total_seconds()/60+1e-6,soc
+        return charge_minutes(c,soc,target,rate,cap)+margin+max(0,float(extra_minutes))<=(w['end'].astimezone(timezone.utc)-at.astimezone(timezone.utc)).total_seconds()/60+1e-6,soc
     ok,soc=feasible(lo)
     if not ok:return lo,soc,False
     left,right=lo,hi; best=lo
@@ -171,10 +171,10 @@ def preferred_and_faster_rates(c, cap, rates):
     return rates[first:]
 
 
-def choose_rate_and_start(c,s,w,target,cap,reserve,adjust,hw,earliest=None,*,rates=()):
+def choose_rate_and_start(c,s,w,target,cap,reserve,adjust,hw,earliest=None,*,rates=(),extra_minutes=0):
     if rates:
         for rate in preferred_and_faster_rates(c, cap, rates):
-            start, soc, feasible = latest_charge_start_for_rate(c,s,w,target,rate,cap,reserve,adjust,earliest)
+            start, soc, feasible = latest_charge_start_for_rate(c,s,w,target,rate,cap,reserve,adjust,earliest,extra_minutes)
             if feasible:
                 return rate,start,soc,True
         return rate,start,soc,False
@@ -182,7 +182,7 @@ def choose_rate_and_start(c,s,w,target,cap,reserve,adjust,hw,earliest=None,*,rat
     preferred=cap*1000*float(c.c.get('preferred_charge_c_rate',.25)); maximum=cap*1000*float(c.c.get('max_charge_c_rate',.4))
     if hw:maximum=min(maximum,hw)
     preferred=min(preferred,maximum); earliest=max(w['start'],earliest or w['start'],key=lambda dt:dt.astimezone(timezone.utc))
-    solve=lambda rate:latest_charge_start_for_rate(c,s,w,target,rate,cap,reserve,adjust,earliest)
+    solve=lambda rate:latest_charge_start_for_rate(c,s,w,target,rate,cap,reserve,adjust,earliest,extra_minutes)
     start,soc,ok=solve(preferred)
     if ok:return int(round(preferred)),start,soc,True
     if maximum<=preferred:
@@ -197,10 +197,10 @@ def choose_rate_and_start(c,s,w,target,cap,reserve,adjust,hw,earliest=None,*,rat
     return int(round(best[0])),best[1],best[2],True
 
 
-def choose_rate(c,soc,target,cap,w,hw,*,rates=()):
+def choose_rate(c,soc,target,cap,w,hw,*,rates=(),extra_minutes=0):
     preferred=cap*1000*float(c.c.get('preferred_charge_c_rate',.25)); maximum=cap*1000*float(c.c.get('max_charge_c_rate',.4)); maximum=min(maximum,hw) if hw else maximum; preferred=min(preferred,maximum)
     avail=(w['end'].astimezone(timezone.utc)-w['start'].astimezone(timezone.utc)).total_seconds()/60; margin=float(c.c.get('charge_safety_margin_minutes',10))
-    fits=lambda rate:charge_minutes(c,soc,target,rate,cap)+margin<=avail
+    fits=lambda rate:charge_minutes(c,soc,target,rate,cap)+margin+max(0,float(extra_minutes))<=avail
     if rates:
         return next((rate for rate in preferred_and_faster_rates(c, cap, rates) if fits(rate)), rates[-1])
     if fits(preferred):return int(round(preferred))

@@ -12,6 +12,7 @@ from common.mqtt import MQTTPublisher
 from controller_db import DB
 from controller_ha import HA
 from controller_utils import as_float, parse_dt, clamp, iso, weighted_quantile, recency_weight
+from overnight_charge_feedback import MAX_MINUTES as OVERNIGHT_ALLOWANCE_MAX_MINUTES
 
 VERSION='0.1.40'; DB_SCHEMA_VERSION=1
 DB_PATH=Path(os.environ.get('CONTROLLER_DB_PATH','/data/controller.db')); OPTIONS_PATH=Path(os.environ.get('OPTIONS_PATH','/data/options.json'))
@@ -272,6 +273,10 @@ class Controller:
         if deep_due:return 'awaiting_deep_low'
         if top_due:return 'top_due'
         return 'normal'
+    def overnight_charge_duration_allowance(self,target):
+        if target<99.5 or not self.db.ok:return 0
+        try:return max(0,min(OVERNIGHT_ALLOWANCE_MAX_MINUTES,int(self.db.get('overnight_charge_duration_allowance_minutes',0) or 0)))
+        except (TypeError,ValueError):return 0
     def calibration_attrs(self):
         return {
             'state':self.calibration_state(),
@@ -780,7 +785,7 @@ class Controller:
 
     async def publish(self,plan=None):
         await self.publish_learning_entities()
-        a={'friendly_name':'Home Energy Controller','version':VERSION,'forecast_entity':self.c.get('home_energy_forecast_entity','sensor.home_energy_forecast'),'controller_inputs_ready':self.discovery_ready,'source_forecast_sequence':self.last_source_forecast_sequence,'forecast_refresh':{'request_entity':self.refresh_request_entity or None,'awaiting':bool(self.pending_refresh_request_id),'pending_request_id':self.pending_refresh_request_id or None,'last_ack_sequence':self.last_refresh_ack_sequence or None},'operation_mode':self.operation_mode(),'calibration':self.calibration_attrs(),'last_plan_attempt':iso(self.last_attempt),'last_successful_plan':iso(self.last_success),'changes':self.changes,'last_error':[{k:v for k,v in e.items() if k!='_impact'} for e in self.errors]}
+        a={'friendly_name':'Home Energy Controller','version':VERSION,'forecast_entity':self.c.get('home_energy_forecast_entity','sensor.home_energy_forecast'),'controller_inputs_ready':self.discovery_ready,'source_forecast_sequence':self.last_source_forecast_sequence,'forecast_refresh':{'request_entity':self.refresh_request_entity or None,'awaiting':bool(self.pending_refresh_request_id),'pending_request_id':self.pending_refresh_request_id or None,'last_ack_sequence':self.last_refresh_ack_sequence or None},'operation_mode':self.operation_mode(),'overnight_charge_duration_allowance_minutes':int(self.db.get('overnight_charge_duration_allowance_minutes',0) or 0) if self.db.ok else 0,'overnight_charge_feedback_pending':self.db.get('overnight_charge_feedback_pending') if self.db.ok else None,'calibration':self.calibration_attrs(),'last_plan_attempt':iso(self.last_attempt),'last_successful_plan':iso(self.last_success),'changes':self.changes,'last_error':[{k:v for k,v in e.items() if k!='_impact'} for e in self.errors]}
         status=self.db.get('status_plan') if self.db.ok else None
         if plan: status=plan
         if status:a.update(status)
@@ -897,7 +902,7 @@ class Controller:
         if base is None:return None
         return clamp(base-forced_adjustment_pct,reserve,100.0)
 
-    def latest_charge_start_for_rate(self,s,w,target,rate,cap,reserve,forced_adjustment_pct,earliest=None):
+    def latest_charge_start_for_rate(self,s,w,target,rate,cap,reserve,forced_adjustment_pct,earliest=None,extra_minutes=0):
         """Find the latest start that still reaches target by off-peak end.
 
         SOC is evaluated at the candidate start from forecast_no_slots, adjusted
@@ -912,7 +917,7 @@ class Controller:
         def feasible(at):
             soc=self.projected_charge_start_soc(s,at,forced_adjustment_pct,reserve)
             if soc is None:return False,None
-            need=self.charge_minutes(soc,target,rate,cap)+margin
+            need=self.charge_minutes(soc,target,rate,cap)+margin+max(0,float(extra_minutes))
             have=(w['end'].astimezone(timezone.utc)-at.astimezone(timezone.utc)).total_seconds()/60.0
             return need<=have+1e-6,soc
 
@@ -936,7 +941,7 @@ class Controller:
         best_soc=self.projected_charge_start_soc(s,best,forced_adjustment_pct,reserve)
         return best,best_soc,True
 
-    def choose_rate_and_start(self,s,w,target,cap,reserve,forced_adjustment_pct,hw,earliest=None):
+    def choose_rate_and_start(self,s,w,target,cap,reserve,forced_adjustment_pct,hw,earliest=None,*,extra_minutes=0):
         """Choose the lowest allowed charge rate that fits, then latest start."""
         preferred=cap*1000*float(self.c.get('preferred_charge_c_rate',.25))
         maximum=cap*1000*float(self.c.get('max_charge_c_rate',.4))
@@ -946,7 +951,7 @@ class Controller:
 
         def solve(rate):
             return self.latest_charge_start_for_rate(
-                s,w,target,rate,cap,reserve,forced_adjustment_pct,earliest
+                s,w,target,rate,cap,reserve,forced_adjustment_pct,earliest,extra_minutes
             )
 
         start,soc,ok=solve(preferred)
@@ -987,9 +992,9 @@ class Controller:
             if ov:mins+=(cap*(ov/100))/((rate/1000)*max(.05,self.band_factor((lo,hi))))*60
         if target>=100:mins+=self.dwell()
         return mins
-    def choose_rate(self,soc,target,cap,w,hw):
+    def choose_rate(self,soc,target,cap,w,hw,*,extra_minutes=0):
         p=cap*1000*float(self.c.get('preferred_charge_c_rate',.25)); mx=cap*1000*float(self.c.get('max_charge_c_rate',.4)); mx=min(mx,hw) if hw else mx; p=min(p,mx); avail=(w['end'].astimezone(timezone.utc)-w['start'].astimezone(timezone.utc)).total_seconds()/60; margin=float(self.c.get('charge_safety_margin_minutes',10))
-        fit=lambda r:self.charge_minutes(soc,target,r,cap)+margin<=avail
+        fit=lambda r:self.charge_minutes(soc,target,r,cap)+margin+max(0,float(extra_minutes))<=avail
         if fit(p):return int(round(p))
         if mx<=p or not fit(mx):return int(round(mx))
         lo,hi=p,mx
@@ -1440,7 +1445,7 @@ class Controller:
                 if fallback:
                     # With no valid no-slots curve use the conservative full
                     # window behaviour retained from the existing safe fallback.
-                    rate=self.choose_rate(initial_soc,target,cap,control_w,hwc)
+                    rate=self.choose_rate(initial_soc,target,cap,control_w,hwc,extra_minutes=self.overnight_charge_duration_allowance(target))
                     cstart=earliest
                     estimated_charge_start_soc=initial_soc
                 elif active and live_soc is not None:
@@ -1450,13 +1455,15 @@ class Controller:
                     # longer represents the pre-catchup state, so favour starting
                     # from the earliest permitted point.
                     rem={'start':earliest,'end':control_w['end'],'rate_p':control_w['rate_p']}
-                    rate=self.choose_rate(live_soc,target,cap,rem,hwc)
-                    mins=self.charge_minutes(live_soc,target,rate,cap)+float(self.c.get('charge_safety_margin_minutes',10))
+                    extra=self.overnight_charge_duration_allowance(target)
+                    rate=self.choose_rate(live_soc,target,cap,rem,hwc,extra_minutes=extra)
+                    mins=self.charge_minutes(live_soc,target,rate,cap)+float(self.c.get('charge_safety_margin_minutes',10))+extra
                     cstart=max(earliest,(control_w['end'].astimezone(timezone.utc)-timedelta(minutes=mins)).astimezone(self.tz),key=lambda d:d.astimezone(timezone.utc))
                     estimated_charge_start_soc=live_soc
                 else:
                     rate,cstart,estimated_charge_start_soc,charge_can_reach_target=self.choose_rate_and_start(
-                        s,control_w,target,cap,reserve,forced_soc_adjustment,hwc,earliest
+                        s,control_w,target,cap,reserve,forced_soc_adjustment,hwc,earliest,
+                        extra_minutes=self.overnight_charge_duration_allowance(target)
                     )
                     if not charge_can_reach_target:
                         self.err('planning','charge','Target SOC cannot be reached within off-peak window even at maximum charge rate',75)
@@ -1816,6 +1823,7 @@ class Controller:
             LOG.info('Process timing: sequence=%d phase=calc_changes elapsed=%.3fs changes=%d',seq,loop.time()-phase,len(self.changes))
             self.health='ok' if ok and not self.errors else 'degraded'
             if ok:
+                self.record_overnight_charge_feedback_plan(p)
                 self.last_success=self.now(); self.confirmed={'charge_start':p['charge']['start'],'charge_end':p['charge']['end'],'charge_rate_w':p['charge']['rate_w'],'charge_target_soc':p['charge']['target_soc'],'discharge_start':p['discharge']['start'],'discharge_end':p['discharge']['end'],'discharge_rate_w':p['discharge']['rate_w'],'discharge_target_soc':p['discharge'].get('target_soc')}; self.db.set('confirmed_plan',self.confirmed); self.db.set('status_plan',p)
             if self.confirmed_writes_this_apply>0:
                 phase=loop.time(); await self.request_forecast_refresh(seq)
@@ -1906,6 +1914,7 @@ class Controller:
         soc=as_float(ss.get('state')) if ss else None
         export_total=as_float(es.get('state')) if es else None
         if soc is None:return
+        self.update_overnight_charge_feedback(n,soc,ss.get('last_updated') if ss else None)
 
         if self.db.ok and self.c.get('calibration_enabled',True):
             now_iso=iso(n)
