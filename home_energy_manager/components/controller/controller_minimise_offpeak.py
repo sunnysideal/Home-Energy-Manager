@@ -95,6 +95,10 @@ async def coordinate_minimise_offpeak(controller, state, plan, window, fallback=
             return None
         rates = (confirmed_rate,)
     rate_options = {'rates': rates} if rates else {}
+    allowance_fn = getattr(controller, 'overnight_charge_duration_allowance', None)
+    extra_minutes = allowance_fn(target) if callable(allowance_fn) else 0
+    if extra_minutes:
+        rate_options['extra_minutes'] = extra_minutes
     feasible = not forecast_missing
     if not needs_charge:
         fallback_rate = max_charge if max_charge is not None else capacity * 250.0

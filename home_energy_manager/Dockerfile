@@ -58,6 +58,8 @@ COPY components/controller/controller_free_electricity.py /app/runtime/controlle
 COPY components/controller/controller_export_generated.py /app/runtime/controller/controller_export_generated.py
 COPY components/controller/controller_power_down.py /app/runtime/controller/controller_power_down.py
 COPY components/controller/controller_battery.py /app/runtime/controller/controller_battery.py
+COPY components/controller/controller_overnight_feedback.py /app/runtime/controller/controller_overnight_feedback.py
+COPY components/controller/overnight_charge_feedback.py /app/runtime/controller/overnight_charge_feedback.py
 COPY components/controller/controller_tariff.py /app/runtime/controller/controller_tariff.py
 COPY components/controller/controller_plan_applier.py /app/runtime/controller/controller_plan_applier.py
 COPY components/controller/controller_overlay_pipeline.py /app/runtime/controller/controller_overlay_pipeline.py
