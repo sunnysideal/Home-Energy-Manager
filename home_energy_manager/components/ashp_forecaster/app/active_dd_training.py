@@ -88,7 +88,12 @@ def build_training(
     is winter.  The final coefficient remains the robust weighted aggregate
     ``sum(active CH kWh) / sum(active DD)`` already implemented by ``Store.model``.
     """
-    from ch_schedule import ensure_schema, observations, learned_models
+    from ch_schedule import (
+        ensure_schema,
+        observations,
+        learned_models,
+        learned_temperature_band_models,
+    )
     ensure_schema(store.db)
     minimum_dd, minimum_ch = _ensure_training_signature(store, cfg)
     now = datetime.now(tz)
@@ -231,4 +236,7 @@ def build_training(
     cutoff = (now.date() - timedelta(days=cfg.training_days)).isoformat()
     coefficient, days, _, _, slots = store.model(cfg.initial_kwh_per_degree_day, cutoff)
     client.ch_schedule_models = learned_models(store.db, cutoff, coefficient)
+    client.ch_temperature_band_models = learned_temperature_band_models(
+        store.db, cutoff, coefficient, cfg.winter_mode_below_c
+    )
     return coefficient, days, slots

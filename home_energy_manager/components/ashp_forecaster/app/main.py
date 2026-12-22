@@ -937,7 +937,15 @@ def forecast_slot_starts(now: datetime, interval_minutes: int, forecast_hours: i
     return result
 
 
-def build_forecast(client: HAClient, store: Store, cfg: Config, coefficient: float, tz: ZoneInfo) -> list[dict[str, Any]]:
+def build_forecast(
+    client: HAClient,
+    store: Store,
+    cfg: Config,
+    coefficient: float,
+    tz: ZoneInfo,
+    *,
+    include_model_metadata: bool = False,
+) -> list[dict[str, Any]]:
     from ch_schedule import state_for
     schedule_bits = getattr(client, "ch_schedule_bits", None)
     schedule_models = getattr(client, "ch_schedule_models", None)
@@ -994,6 +1002,9 @@ def build_forecast(client: HAClient, store: Store, cfg: Config, coefficient: flo
             "dhw_kwh": round(dhw_kwh, 4),
             "energy_kwh": round(total_kwh, 4),
         })
+        if include_model_metadata:
+            result[-1]["schedule_state"] = schedule_name
+            result[-1]["coefficient_kwh_per_dd"] = round(selected_coefficient, 4)
     return result
 
 
@@ -1003,7 +1014,17 @@ def sum_until(forecast: list[dict[str, Any]], end: datetime) -> float:
                if parse_dt(slot["start"]).astimezone(timezone.utc) < limit)
 
 
-def publish(client: HAClient, cfg: Config, coefficient: float, training_days: int, training_slots: int, forecast: list[dict[str, Any]], tz: ZoneInfo) -> None:
+def publish(
+    client: HAClient,
+    cfg: Config,
+    coefficient: float,
+    training_days: int,
+    training_slots: int,
+    forecast: list[dict[str, Any]],
+    tz: ZoneInfo,
+    band_forecast: list[dict[str, Any]] | None = None,
+    band_models: dict[str, dict] | None = None,
+) -> None:
     now = datetime.now(tz)
     next_30 = forecast[0]["energy_kwh"] if forecast else 0.0
     next_24_end = (now.astimezone(timezone.utc) + timedelta(hours=24)).astimezone(tz)
@@ -1032,14 +1053,88 @@ def publish(client: HAClient, cfg: Config, coefficient: float, training_days: in
             attrs.update(extra)
         client.set_sensor(entity, round(state, 3), attrs)
 
+    baseline_public_forecast = [
+        {
+            key: value
+            for key, value in slot.items()
+            if key not in {"schedule_state", "coefficient_kwh_per_dd"}
+        }
+        for slot in forecast
+    ]
     sensor("sensor.ashp_forecast_next_30m", next_30, "ASHP Forecast Next 30m")
     sensor("sensor.ashp_forecast_remaining_today", sum_until(forecast, midnight), "ASHP Forecast Remaining Today")
-    sensor("sensor.ashp_forecast_next_24h", sum_until(forecast, next_24_end), "ASHP Forecast Next 24h", {"forecast": forecast})
-    sensor("sensor.ashp_forecast_next_48h", sum_until(forecast, next_48_end), "ASHP Forecast Next 48h", {"forecast": forecast})
+    sensor("sensor.ashp_forecast_next_24h", sum_until(forecast, next_24_end), "ASHP Forecast Next 24h", {"forecast": baseline_public_forecast})
+    sensor("sensor.ashp_forecast_next_48h", sum_until(forecast, next_48_end), "ASHP Forecast Next 48h", {"forecast": baseline_public_forecast})
     ch_48 = sum(float(slot.get("ch_kwh", 0.0)) for slot in forecast if parse_dt(slot["start"]).astimezone(timezone.utc) < next_48_end.astimezone(timezone.utc))
     dhw_48 = sum(float(slot.get("dhw_kwh", 0.0)) for slot in forecast if parse_dt(slot["start"]).astimezone(timezone.utc) < next_48_end.astimezone(timezone.utc))
     sensor("sensor.ashp_forecast_ch_next_48h", ch_48, "ASHP CH Forecast Next 48h")
     sensor("sensor.ashp_forecast_dhw_next_48h", dhw_48, "ASHP DHW Forecast Next 48h")
+
+    if band_forecast is not None:
+        band_common = {
+            **common,
+            "model_variant": "temperature_band_shadow",
+            "baseline_model": "schedule_kwh_per_degree_day",
+            "band_model_fallbacks": {
+                "normal": "sensor.ashp_forecast_normal_kwh_per_degree_day",
+                "setback": "sensor.ashp_forecast_setback_kwh_per_degree_day",
+            },
+            "band_models": {
+                key: {
+                    "coefficient_kwh_per_dd": round(float(info["coefficient"]), 4),
+                    "learned": bool(info["learned"]),
+                    "source": info["source"],
+                    "training_slots": int(info["slots"]),
+                    "training_days": int(info["days"]),
+                    "training_degree_days": round(float(info["degree_days"]), 4),
+                }
+                for key, info in (band_models or {}).items()
+            },
+        }
+
+        def band_sensor(entity: str, state: float, name: str, extra: dict[str, Any] | None = None):
+            attrs = {
+                "friendly_name": name,
+                "unit_of_measurement": "kWh",
+                "device_class": "energy",
+                **band_common,
+            }
+            if extra:
+                attrs.update(extra)
+            client.set_sensor(entity, round(state, 3), attrs)
+
+        band_sensor(
+            "sensor.ashp_forecast_band_adjusted_next_30m",
+            float(band_forecast[0]["energy_kwh"]) if band_forecast else 0.0,
+            "ASHP Forecast Band Adjusted Next 30m",
+        )
+        band_sensor(
+            "sensor.ashp_forecast_band_adjusted_remaining_today",
+            sum_until(band_forecast, midnight),
+            "ASHP Forecast Band Adjusted Remaining Today",
+        )
+        band_sensor(
+            "sensor.ashp_forecast_band_adjusted_next_24h",
+            sum_until(band_forecast, next_24_end),
+            "ASHP Forecast Band Adjusted Next 24h",
+            {"forecast": band_forecast},
+        )
+        band_sensor(
+            "sensor.ashp_forecast_band_adjusted_next_48h",
+            sum_until(band_forecast, next_48_end),
+            "ASHP Forecast Band Adjusted Next 48h",
+            {"forecast": band_forecast},
+        )
+        band_ch_48 = sum(
+            float(slot.get("ch_kwh", 0.0))
+            for slot in band_forecast
+            if parse_dt(slot["start"]).astimezone(timezone.utc) < next_48_end.astimezone(timezone.utc)
+        )
+        band_sensor(
+            "sensor.ashp_forecast_band_adjusted_ch_next_48h",
+            band_ch_48,
+            "ASHP CH Forecast Band Adjusted Next 48h",
+        )
 
     client.set_sensor(
         "sensor.ashp_forecast_kwh_per_degree_day",
@@ -1065,12 +1160,33 @@ def run_once(client: HAClient, store: Store, cfg: Config, tz: ZoneInfo) -> None:
     )
     coefficient, training_days, training_slots = build_training(client, store, cfg, tz)
     dhw_days = build_dhw_training(client, store, cfg, tz)
-    forecast = build_forecast(client, store, cfg, coefficient, tz)
-    publish(client, cfg, coefficient, training_days, training_slots, forecast, tz)
+    forecast = build_forecast(
+        client, store, cfg, coefficient, tz, include_model_metadata=True
+    )
+    from ch_schedule import apply_temperature_band_models
+
+    band_forecast = apply_temperature_band_models(
+        forecast,
+        getattr(client, "ch_temperature_band_models", None),
+        cfg.winter_mode_below_c,
+    )
+    band_models = getattr(client, "ch_temperature_band_models", None)
+    publish(
+        client,
+        cfg,
+        coefficient,
+        training_days,
+        training_slots,
+        forecast,
+        tz,
+        band_forecast,
+        band_models,
+    )
     total24 = sum(float(x["energy_kwh"]) for x in forecast[: int(24 * 60 / cfg.forecast_interval_minutes)])
+    band_total24 = sum(float(x["energy_kwh"]) for x in band_forecast[: int(24 * 60 / cfg.forecast_interval_minutes)])
     LOG.info(
-        "Forecast published: coefficient=%.3f kWh/DD, training_days=%d, training_slots=%d, forecast_slots=%d, approx_next_24h=%.2f kWh",
-        coefficient, training_days, training_slots, len(forecast), total24,
+        "Forecast published: coefficient=%.3f kWh/DD, training_days=%d, training_slots=%d, forecast_slots=%d, baseline_next_24h=%.2f kWh, band_adjusted_next_24h=%.2f kWh, delta=%+.2f kWh",
+        coefficient, training_days, training_slots, len(forecast), total24, band_total24, band_total24 - total24,
     )
 
 

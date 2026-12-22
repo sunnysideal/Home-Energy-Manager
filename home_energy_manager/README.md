@@ -37,6 +37,8 @@ All weather-bias learning remains diagnostic only. `calibration_applied` remains
 
 `sensor.ashp_ch_forecast_mae` provides separate end-to-end CH electrical-energy validation. Each published 30-minute CH forecast is retained in the ASHP database and later compared with measured CH electrical energy for the same completed slot. Repeated refreshes do not overweight a target: headline, heating-active and temperature-band metrics use the latest forecast before the slot, while each horizon bucket scores one forecast per target nearest that bucket's midpoint checkpoint. Its state is rolling MAE in kWh; attributes include raw observation count, scored sample count, forecast-minus-actual bias, RMSE, WAPE, 0–6/6–12/12–24/24–36/36–48 hour horizon summaries, heating-active accuracy and the same dynamic temperature-band structure used by the weather diagnostics. These metrics are diagnostic only and do not change the production kWh/DD model.
 
+The `sensor.ashp_forecast_band_adjusted_*` entities provide a parallel shadow forecast using learned kWh/DD rates by outdoor-temperature band. They use schedule-specific rates where supported, then pooled band rates, and fall back to the existing schedule coefficient when band evidence is sparse. The original forecast entities remain unchanged. `sensor.ashp_ch_band_adjusted_forecast_mae` scores the shadow against actual CH energy; the app log reports both models and a matched-target MAE/WAPE/bias comparison. Shadow scoring starts from deployment and does not rewrite earlier forecasts.
+
 ### Short-term ASHP weather anchoring
 
 The CH forecast uses the live outdoor temperature to correct the provider forecast

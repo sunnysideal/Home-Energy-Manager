@@ -1,5 +1,9 @@
 # Release notes
 
+## 0.1.145
+
+- Added shadow ASHP forecasts using learned outdoor-temperature-band kWh/DD rates, with per-band training evidence and matched-target accuracy comparisons against the existing forecast.
+
 ## 0.1.144
 
 - Overnight charge feedback now uses the SOC value available at the off-peak cutoff even when the entity has not changed recently. SOC readings up to six hours old are accepted; older readings are rejected.
