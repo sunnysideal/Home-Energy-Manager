@@ -78,7 +78,7 @@ def test_fresh_cutoff_miss_steps_allowance_up_once():
     assert controller.db.get("overnight_charge_duration_allowance_minutes") == 5
 
 
-def test_early_full_steps_allowance_down_but_stale_cutoff_does_not():
+def test_early_full_steps_allowance_down_and_unchanged_cutoff_soc_counts():
     end = datetime(2026, 12, 22, 5, 30, tzinfo=timezone.utc)
     early = FeedbackController(
         {"overnight_charge_duration_allowance_minutes": 4,
@@ -93,13 +93,28 @@ def test_early_full_steps_allowance_down_but_stale_cutoff_does_not():
     early.update_overnight_charge_feedback(now, 99, now.isoformat())
     assert early.db.get("overnight_charge_duration_allowance_minutes") == 3
 
-    stale = FeedbackController(
+    unchanged = FeedbackController(
         {"overnight_charge_duration_allowance_minutes": 4,
          "overnight_charge_feedback_pending": {
              "start": (end - timedelta(hours=6)).isoformat(),
              "end": end.isoformat(), "eligible": True,
          }},
-        (end - timedelta(seconds=20), 99, None),
+        None,
     )
-    stale.update_overnight_charge_feedback(now, 99, (now - timedelta(minutes=5)).isoformat())
-    assert stale.db.get("overnight_charge_duration_allowance_minutes") == 4
+    unchanged.update_overnight_charge_feedback(now, 99, (now - timedelta(minutes=5)).isoformat())
+    assert unchanged.db.get("overnight_charge_duration_allowance_minutes") == 5
+
+
+def test_cutoff_soc_older_than_six_hours_is_rejected():
+    end = datetime(2026, 12, 22, 5, 30, tzinfo=timezone.utc)
+    controller = FeedbackController(
+        {"overnight_charge_duration_allowance_minutes": 4,
+         "overnight_charge_feedback_pending": {
+             "start": (end - timedelta(hours=6)).isoformat(),
+             "end": end.isoformat(), "eligible": True,
+         }},
+        None,
+    )
+    now = end + timedelta(seconds=20)
+    controller.update_overnight_charge_feedback(now, 99, (now - timedelta(hours=7)).isoformat())
+    assert controller.db.get("overnight_charge_duration_allowance_minutes") == 4

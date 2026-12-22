@@ -10,6 +10,8 @@ from overnight_charge_feedback import (
     regular_full_target_plan,
 )
 
+MAX_SOC_AGE_SECONDS = 6 * 60 * 60
+
 
 class OvernightChargeFeedback:
     def record_overnight_charge_feedback_plan(self, plan):
@@ -63,7 +65,7 @@ class OvernightChargeFeedback:
             soc_stamp
             and -60
             <= (now_utc - soc_stamp.astimezone(timezone.utc)).total_seconds()
-            <= max(90, sample_interval * 2)
+            <= MAX_SOC_AGE_SECONDS
         )
         if start_utc <= now_utc <= end_utc and soc_fresh and soc >= 100 and not record.get("reached_100_at"):
             record["reached_100_at"] = iso(now)
@@ -72,16 +74,11 @@ class OvernightChargeFeedback:
         if now_utc <= end_utc:
             return
 
-        prior = self.last_sample
-        boundary_fresh = (
-            soc_fresh
-            and prior is not None
-            and prior[0].astimezone(timezone.utc) <= end_utc
-            and (now_utc - end_utc).total_seconds() <= sample_interval * 2
-            and (now_utc - prior[0].astimezone(timezone.utc)).total_seconds() <= sample_interval * 2
-        )
+        at_cutoff = (
+            now_utc - end_utc
+        ).total_seconds() <= max(90, sample_interval * 2)
         record["processed"] = True
-        if boundary_fresh:
+        if at_cutoff and soc_fresh:
             reached_at = parse_dt(record.get("reached_100_at"))
             reached = bool(reached_at and reached_at.astimezone(timezone.utc) <= end_utc) or soc >= 100
             early = bool(
