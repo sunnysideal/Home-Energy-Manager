@@ -39,12 +39,31 @@ The add-on publishes these state entities through Home Assistant's REST API:
 - `sensor.ashp_forecast_remaining_today`
 - `sensor.ashp_forecast_next_24h`
 - `sensor.ashp_forecast_next_48h`
+- `sensor.ashp_forecast_band_adjusted_next_30m`
+- `sensor.ashp_forecast_band_adjusted_remaining_today`
+- `sensor.ashp_forecast_band_adjusted_next_24h`
+- `sensor.ashp_forecast_band_adjusted_next_48h`
+- `sensor.ashp_forecast_band_adjusted_ch_next_48h`
 - `sensor.ashp_forecast_kwh_per_degree_day`
 - `sensor.ashp_ch_forecast_mae`
+- `sensor.ashp_ch_band_adjusted_forecast_mae`
 
 The `sensor.ashp_forecast_next_24h` attributes include the half-hour forecast series.
 
+The band-adjusted sensors publish a parallel shadow forecast. They use learned
+historical kWh/DD rates for supported outdoor-temperature bands. It uses the
+normal/setback schedule-specific rate where supported, then a pooled rate for the
+temperature band, and finally the existing schedule coefficient if the band has
+fewer than 24 training slots, 1.5 DD, or three distinct training days. The
+original forecast entities are unchanged. The shadow forecast still uses provider
+forecast temperatures and does not apply weather-temperature calibration.
+
 `sensor.ashp_ch_forecast_mae` is a diagnostic end-to-end accuracy sensor for space-heating electrical energy. Published CH forecasts are persisted before their target slots complete, then compared with the measured CH cumulative-energy delta and actual mean outdoor temperature for the same slot. Repeated forecast refreshes remain stored but are deduplicated for scoring: headline, heating-active and temperature-band metrics use the latest pre-slot forecast, and horizon buckets use one forecast per target nearest the bucket midpoint. The state is rolling MAE in kWh. Attributes expose raw observations, scored samples, signed forecast-minus-actual bias, RMSE, WAPE, forecast-horizon buckets, heating-active accuracy and dynamic outdoor-temperature bands. The validation never reconstructs old forecasts using a newer coefficient and does not change production forecasting behaviour.
+
+`sensor.ashp_ch_band_adjusted_forecast_mae` reports the same metrics for the
+band-adjusted shadow output. The app logs both model scores and a matched-target
+comparison of MAE, WAPE and signed bias. Shadow scoring starts with no historical
+shadow forecasts; earlier forecasts are not retrospectively rewritten.
 
 These are REST-created states rather than entities supplied by a custom integration. They are republished by the add-on after Home Assistant/add-on restarts.
 

@@ -20,6 +20,14 @@ OBSERVATIONAL_SAMPLES = 12
 OBSERVATIONAL_DAYS = 2
 RELIABLE_SAMPLES = 48
 RELIABLE_DAYS = 3
+BASELINE_TABLE = "ch_forecast_observations"
+BAND_ADJUSTED_TABLE = "ch_forecast_band_adjusted_observations"
+
+
+def _table_name(table: str) -> str:
+    if table not in {BASELINE_TABLE, BAND_ADJUSTED_TABLE}:
+        raise ValueError(f"unsupported CH forecast validation table: {table}")
+    return table
 
 
 def _iso(value: datetime) -> str:
@@ -32,10 +40,11 @@ def _parse_dt(value: str) -> datetime:
     return datetime.fromisoformat(value.replace("Z", "+00:00"))
 
 
-def ensure_schema(db: sqlite3.Connection) -> None:
+def ensure_schema(db: sqlite3.Connection, table: str = BASELINE_TABLE) -> None:
+    table = _table_name(table)
     db.execute(
-        """
-        CREATE TABLE IF NOT EXISTS ch_forecast_observations (
+        f"""
+        CREATE TABLE IF NOT EXISTS {table} (
             issued_at TEXT NOT NULL,
             target_start TEXT NOT NULL,
             target_end TEXT NOT NULL,
@@ -60,12 +69,12 @@ def ensure_schema(db: sqlite3.Connection) -> None:
         """
     )
     db.execute(
-        "CREATE INDEX IF NOT EXISTS idx_ch_forecast_target "
-        "ON ch_forecast_observations(target_start, target_end)"
+        f"CREATE INDEX IF NOT EXISTS idx_{table}_target "
+        f"ON {table}(target_start, target_end)"
     )
     db.execute(
-        "CREATE INDEX IF NOT EXISTS idx_ch_forecast_pending "
-        "ON ch_forecast_observations(actual_ch_kwh, target_end)"
+        f"CREATE INDEX IF NOT EXISTS idx_{table}_pending "
+        f"ON {table}(actual_ch_kwh, target_end)"
     )
     db.commit()
 
@@ -80,8 +89,10 @@ def record_published_forecast(
     winter_mode_below_c: float | None,
     summer_mode_above_c: float | None,
     forecast_status: str,
+    table: str = BASELINE_TABLE,
 ) -> int:
-    ensure_schema(db)
+    table = _table_name(table)
+    ensure_schema(db, table)
     if issued_at.tzinfo is None:
         raise ValueError("issued_at must be timezone-aware")
     interval = timedelta(minutes=max(1, int(interval_minutes)))
@@ -129,8 +140,8 @@ def record_published_forecast(
     before = db.total_changes
     with db:
         db.executemany(
-            """
-            INSERT OR IGNORE INTO ch_forecast_observations(
+            f"""
+            INSERT OR IGNORE INTO {table}(
                 issued_at,target_start,target_end,horizon_hours,forecast_ch_kwh,
                 forecast_temperature_c,forecast_degree_days,coefficient_kwh_per_dd,
                 forecast_heating_mode,forecast_heating_enabled,dhw_active,
@@ -215,21 +226,26 @@ def complete_pending_actuals(
     outdoor_temperature_entity: str,
     now: datetime,
     lookback_hours: int = DEFAULT_LOOKBACK_HOURS,
+    tables: tuple[str, ...] = (BASELINE_TABLE,),
 ) -> tuple[int, int, int]:
-    ensure_schema(db)
+    tables = tuple(_table_name(table) for table in tables)
+    for table in tables:
+        ensure_schema(db, table)
     earliest = now - timedelta(hours=max(1, int(lookback_hours)))
-    rows = db.execute(
-        """
-        SELECT DISTINCT target_start,target_end
-        FROM ch_forecast_observations
-        WHERE actual_ch_kwh IS NULL
-          AND completed_at IS NULL
-          AND target_end <= ?
-          AND target_end >= ?
-        ORDER BY target_start
-        """,
-        (_iso(now), _iso(earliest)),
-    ).fetchall()
+    rows = []
+    for table in tables:
+        rows.extend(db.execute(
+            f"""
+            SELECT DISTINCT target_start,target_end
+            FROM {table}
+            WHERE actual_ch_kwh IS NULL
+              AND completed_at IS NULL
+              AND target_end <= ?
+              AND target_end >= ?
+            """,
+            (_iso(now), _iso(earliest)),
+        ).fetchall())
+    rows = sorted(set(rows), key=lambda row: row[0])
     if not rows:
         return 0, 0, 0
 
@@ -247,14 +263,15 @@ def complete_pending_actuals(
             if actual_kwh is None:
                 if quality == "energy_counter_reset":
                     invalid += 1
-                    db.execute(
-                        """
-                        UPDATE ch_forecast_observations
-                        SET completed_at=?, data_quality=?
-                        WHERE target_start=? AND actual_ch_kwh IS NULL AND completed_at IS NULL
-                        """,
-                        (_iso(now), quality, _iso(start)),
-                    )
+                    for table in tables:
+                        db.execute(
+                            f"""
+                            UPDATE {table}
+                            SET completed_at=?, data_quality=?
+                            WHERE target_start=? AND actual_ch_kwh IS NULL AND completed_at IS NULL
+                            """,
+                            (_iso(now), quality, _iso(start)),
+                        )
                 else:
                     missing += 1
                 continue
@@ -262,19 +279,21 @@ def complete_pending_actuals(
                 missing += 1
                 continue
             before = db.total_changes
-            db.execute(
-                """
-                UPDATE ch_forecast_observations
-                SET actual_ch_kwh=?,
-                    actual_mean_temperature_c=?,
-                    error_kwh=forecast_ch_kwh-?,
-                    completed_at=?,
-                    data_quality='complete'
-                WHERE target_start=? AND actual_ch_kwh IS NULL AND completed_at IS NULL
-                """,
-                (actual_kwh, actual_temp, actual_kwh, _iso(now), _iso(start)),
-            )
-            completed += db.total_changes - before
+            for table in tables:
+                db.execute(
+                    f"""
+                    UPDATE {table}
+                    SET actual_ch_kwh=?,
+                        actual_mean_temperature_c=?,
+                        error_kwh=forecast_ch_kwh-?,
+                        completed_at=?,
+                        data_quality='complete'
+                    WHERE target_start=? AND actual_ch_kwh IS NULL AND completed_at IS NULL
+                    """,
+                    (actual_kwh, actual_temp, actual_kwh, _iso(now), _iso(start)),
+                )
+                completed += db.total_changes - before
+                before = db.total_changes
     return completed, invalid, missing
 
 
@@ -372,15 +391,18 @@ def accuracy_summary(
     winter_threshold_c: float,
     window_days: int = DEFAULT_WINDOW_DAYS,
     max_horizon_hours: float = 48.0,
+    table: str = BASELINE_TABLE,
+    window_start: datetime | None = None,
 ) -> dict[str, Any]:
-    ensure_schema(db)
-    cutoff = now - timedelta(days=max(1, int(window_days)))
+    table = _table_name(table)
+    ensure_schema(db, table)
+    cutoff = window_start or now - timedelta(days=max(1, int(window_days)))
     raw = db.execute(
-        """
+        f"""
         SELECT issued_at,target_start,horizon_hours,forecast_ch_kwh,actual_ch_kwh,
                error_kwh,actual_mean_temperature_c,forecast_heating_enabled,
                coefficient_kwh_per_dd,forecast_status
-        FROM ch_forecast_observations
+        FROM {table}
         WHERE data_quality='complete'
           AND actual_ch_kwh IS NOT NULL
           AND error_kwh IS NOT NULL

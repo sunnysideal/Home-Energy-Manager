@@ -71,7 +71,12 @@ def test_published_48h_sensor_is_the_capture_boundary_for_healthy_and_degraded(m
         "SELECT forecast_status,forecast_ch_kwh FROM ch_forecast_observations ORDER BY target_start"
     ).fetchall()
     assert rows == [("healthy", 0.42), ("degraded", 0.42)]
-    assert len(published) == 3
+    client.set_sensor("sensor.ashp_forecast_band_adjusted_next_48h", 1.4, _attrs(target))
+    shadow_rows = db.execute(
+        "SELECT forecast_status,forecast_ch_kwh FROM ch_forecast_band_adjusted_observations"
+    ).fetchall()
+    assert shadow_rows == [("healthy", 0.42)]
+    assert len(published) == 4
 
 
 def test_ch_accuracy_entity_contains_end_to_end_validation_fields(monkeypatch) -> None:
@@ -114,3 +119,6 @@ def test_ch_accuracy_entity_contains_end_to_end_validation_fields(monkeypatch) -
     assert attrs["horizons"]["0_6h"]["samples"] == 1
     assert "temperature_analysis" in attrs
     assert attrs["heating_active"]["samples"] == 1
+    shadow_state, shadow_attrs = states[runner.CH_BAND_ADJUSTED_SCORE_ENTITY]
+    assert shadow_state == 0.0
+    assert shadow_attrs["model_variant"] == "band_adjusted"

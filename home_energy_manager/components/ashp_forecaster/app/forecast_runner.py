@@ -20,6 +20,8 @@ from ashp_database import DB_STARTUP_RETRY_SECONDS, is_database_locked
 from ch_schedule import capture as capture_ch_schedule, publish_models as publish_ch_models
 from common.forecast_slots import production_slot_start
 from ch_forecast_validation import (
+    BAND_ADJUSTED_TABLE,
+    BASELINE_TABLE,
     accuracy_summary as ch_accuracy_summary,
     complete_pending_actuals as complete_pending_ch_actuals,
     ensure_schema as ensure_ch_validation_schema,
@@ -40,6 +42,7 @@ SOURCE_ENTITY = "sensor.ashp_dhw_production_source"
 HEALTH_ENTITY = "sensor.ashp_forecast_health"
 WEATHER_SCORE_ENTITY = "sensor.ashp_weather_raw_mae"
 CH_SCORE_ENTITY = "sensor.ashp_ch_forecast_mae"
+CH_BAND_ADJUSTED_SCORE_ENTITY = "sensor.ashp_ch_band_adjusted_forecast_mae"
 THERMAL_REFRESH_WAIT_SECONDS = 8.0
 THERMAL_REFRESH_POLL_SECONDS = 0.25
 
@@ -85,7 +88,12 @@ class HorizonHAClient(legacy.HAClient):
 
     def set_sensor(self, entity_id: str, state, attributes: dict) -> None:
         super().set_sensor(entity_id, state, attributes)
-        if entity_id != "sensor.ashp_forecast_next_48h":
+        table_by_entity = {
+            "sensor.ashp_forecast_next_48h": BASELINE_TABLE,
+            "sensor.ashp_forecast_band_adjusted_next_48h": BAND_ADJUSTED_TABLE,
+        }
+        table = table_by_entity.get(entity_id)
+        if table is None:
             return
         validation_db = getattr(self, "ch_validation_db", None)
         forecast = attributes.get("forecast") if isinstance(attributes, dict) else None
@@ -101,6 +109,7 @@ class HorizonHAClient(legacy.HAClient):
                 winter_mode_below_c=attributes.get("winter_mode_below_c"),
                 summer_mode_above_c=attributes.get("summer_mode_above_c"),
                 forecast_status=str(attributes.get("aggregate_status") or "healthy"),
+                table=table,
             )
             if stored:
                 LOG.debug("Stored %d published CH forecast validation rows", stored)
@@ -328,6 +337,24 @@ def _publish_degraded_ch_forecast(
     unknown_energy_sensor("sensor.ashp_forecast_remaining_today", "ASHP Forecast Remaining Today")
     unknown_energy_sensor("sensor.ashp_forecast_next_24h", "ASHP Forecast Next 24h", {"forecast": forecast})
     unknown_energy_sensor("sensor.ashp_forecast_next_48h", "ASHP Forecast Next 48h", {"forecast": forecast})
+    unknown_energy_sensor(
+        "sensor.ashp_forecast_band_adjusted_next_30m",
+        "ASHP Forecast Band Adjusted Next 30m",
+    )
+    unknown_energy_sensor(
+        "sensor.ashp_forecast_band_adjusted_remaining_today",
+        "ASHP Forecast Band Adjusted Remaining Today",
+    )
+    unknown_energy_sensor(
+        "sensor.ashp_forecast_band_adjusted_next_24h",
+        "ASHP Forecast Band Adjusted Next 24h",
+        {"model_variant": "temperature_band_shadow"},
+    )
+    unknown_energy_sensor(
+        "sensor.ashp_forecast_band_adjusted_next_48h",
+        "ASHP Forecast Band Adjusted Next 48h",
+        {"model_variant": "temperature_band_shadow"},
+    )
 
     client.set_sensor(
         "sensor.ashp_forecast_ch_next_48h",
@@ -341,6 +368,11 @@ def _publish_degraded_ch_forecast(
         },
     )
     unknown_energy_sensor("sensor.ashp_forecast_dhw_next_48h", "ASHP DHW Forecast Next 48h")
+    unknown_energy_sensor(
+        "sensor.ashp_forecast_band_adjusted_ch_next_48h",
+        "ASHP CH Forecast Band Adjusted Next 48h",
+        {"model_variant": "temperature_band_shadow"},
+    )
     _publish_health(client, "degraded", ch_status="fresh", dhw_status="unavailable", reason=reason)
     LOG.warning(
         "ASHP forecast published degraded: CH fresh, DHW unavailable, forecast_slots=%d, ch_today=%.2f kWh, reason=%s",
@@ -466,71 +498,126 @@ def _publish_weather_scores(client: HorizonHAClient, store: legacy.Store, cfg, t
 def _publish_ch_scores(client: HorizonHAClient, store: legacy.Store, cfg, tz: ZoneInfo, *, log_summary: bool) -> None:
     try:
         now = datetime.now(tz)
-        summary = ch_accuracy_summary(
+        band_summary = ch_accuracy_summary(
             store.db,
             now=now,
             winter_threshold_c=cfg.winter_mode_below_c,
+            table=BAND_ADJUSTED_TABLE,
         )
-        overall = summary["overall"]
-        state = overall["mae_kwh"] if overall["mae_kwh"] is not None else 0.0
-        client.set_sensor(
-            CH_SCORE_ENTITY,
-            round(float(state), 4),
-            {
-                "friendly_name": "ASHP CH Forecast MAE",
-                "unit_of_measurement": "kWh",
-                "device_class": "energy",
-                "phase": "issued_forecast_validation",
-                "samples": overall["samples"],
-                "raw_observations": summary["raw_observations"],
-                "distinct_days": overall["distinct_days"],
-                "mean_bias_kwh": overall["mean_bias_kwh"],
-                "mae_kwh": overall["mae_kwh"],
-                "rmse_kwh": overall["rmse_kwh"],
-                "wape_pct": overall["wape_pct"],
-                "evaluated_forecast_kwh": overall["forecast_kwh"],
-                "evaluated_actual_kwh": overall["actual_kwh"],
-                "error_definition": summary["error_definition"],
-                "selection_definition": summary["selection_definition"],
-                "window_days": summary["window_days"],
-                "horizons": summary["horizons"],
-                "temperature_analysis": summary["temperature_analysis"],
-                "heating_active": summary["heating_active"],
-                "oldest_target": summary["oldest_target"],
-                "newest_target": summary["newest_target"],
-                "last_updated": now.isoformat(),
-            },
-        )
-        if log_summary and overall["samples"]:
-            LOG.info(
-                "CH forecast accuracy: window=%dd raw=%d samples=%d days=%d bias=%skWh MAE=%skWh RMSE=%skWh WAPE=%s%%",
-                summary["window_days"],
-                summary["raw_observations"],
-                overall["samples"],
-                overall["distinct_days"],
-                _fmt_metric(overall["mean_bias_kwh"]),
-                _fmt_metric(overall["mae_kwh"]),
-                _fmt_metric(overall["rmse_kwh"]),
-                _fmt_metric(overall["wape_pct"]),
+        shared_start = None
+        if band_summary["oldest_target"]:
+            shared_start = datetime.fromisoformat(
+                band_summary["oldest_target"].replace("Z", "+00:00")
             )
-            horizon_log = []
-            for name, result in summary["horizons"].items():
-                horizon_log.append(
-                    f"{name}:raw={result['raw_observations']},n={result['samples']},days={result['distinct_days']},"
-                    f"bias={_fmt_metric(result['mean_bias_kwh'])},MAE={_fmt_metric(result['mae_kwh'])},"
-                    f"WAPE={_fmt_metric(result['wape_pct'])}%"
+        baseline_summary = ch_accuracy_summary(
+            store.db,
+            now=now,
+            winter_threshold_c=cfg.winter_mode_below_c,
+            table=BASELINE_TABLE,
+        )
+        matched_baseline_summary = (
+            ch_accuracy_summary(
+                store.db,
+                now=now,
+                winter_threshold_c=cfg.winter_mode_below_c,
+                table=BASELINE_TABLE,
+                window_start=shared_start,
+            )
+            if shared_start is not None
+            else baseline_summary
+        )
+        summaries = (
+            (CH_SCORE_ENTITY, "ASHP CH Forecast MAE", baseline_summary, "baseline"),
+            (
+                CH_BAND_ADJUSTED_SCORE_ENTITY,
+                "ASHP CH Band-Adjusted Forecast MAE",
+                band_summary,
+                "band_adjusted",
+            ),
+        )
+        for entity, name, summary, variant in summaries:
+            overall = summary["overall"]
+            state = overall["mae_kwh"] if overall["mae_kwh"] is not None else 0.0
+            client.set_sensor(
+                entity,
+                round(float(state), 4),
+                {
+                    "friendly_name": name,
+                    "unit_of_measurement": "kWh",
+                    "device_class": "energy",
+                    "phase": "issued_forecast_validation",
+                    "model_variant": variant,
+                    "samples": overall["samples"],
+                    "raw_observations": summary["raw_observations"],
+                    "distinct_days": overall["distinct_days"],
+                    "mean_bias_kwh": overall["mean_bias_kwh"],
+                    "mae_kwh": overall["mae_kwh"],
+                    "rmse_kwh": overall["rmse_kwh"],
+                    "wape_pct": overall["wape_pct"],
+                    "evaluated_forecast_kwh": overall["forecast_kwh"],
+                    "evaluated_actual_kwh": overall["actual_kwh"],
+                    "error_definition": summary["error_definition"],
+                    "selection_definition": summary["selection_definition"],
+                    "window_days": summary["window_days"],
+                    "window_start": summary["window_start"],
+                    "horizons": summary["horizons"],
+                    "temperature_analysis": summary["temperature_analysis"],
+                    "heating_active": summary["heating_active"],
+                    "oldest_target": summary["oldest_target"],
+                    "newest_target": summary["newest_target"],
+                    "last_updated": now.isoformat(),
+                },
+            )
+            if log_summary and overall["samples"]:
+                LOG.info(
+                    "CH forecast accuracy model=%s window_start=%s samples=%d days=%d bias=%skWh MAE=%skWh RMSE=%skWh WAPE=%s%%",
+                    variant,
+                    summary["window_start"],
+                    overall["samples"],
+                    overall["distinct_days"],
+                    _fmt_metric(overall["mean_bias_kwh"]),
+                    _fmt_metric(overall["mae_kwh"]),
+                    _fmt_metric(overall["rmse_kwh"]),
+                    _fmt_metric(overall["wape_pct"]),
                 )
-            LOG.info("CH forecast accuracy horizons: %s", "; ".join(horizon_log))
-            heating = summary["heating_active"]
+                if variant == "baseline":
+                    horizon_log = []
+                    for horizon_name, result in summary["horizons"].items():
+                        horizon_log.append(
+                            f"{horizon_name}:raw={result['raw_observations']},n={result['samples']},days={result['distinct_days']},"
+                            f"bias={_fmt_metric(result['mean_bias_kwh'])},MAE={_fmt_metric(result['mae_kwh'])},"
+                            f"WAPE={_fmt_metric(result['wape_pct'])}%"
+                        )
+                    LOG.info("CH forecast accuracy horizons: %s", "; ".join(horizon_log))
+                    heating = summary["heating_active"]
+                    LOG.info(
+                        "CH forecast accuracy heating-active: raw=%d samples=%d days=%d evidence=%s bias=%skWh MAE=%skWh WAPE=%s%%",
+                        heating["raw_observations"],
+                        heating["samples"],
+                        heating["distinct_days"],
+                        heating["evidence"],
+                        _fmt_metric(heating["mean_bias_kwh"]),
+                        _fmt_metric(heating["mae_kwh"]),
+                        _fmt_metric(heating["wape_pct"]),
+                    )
+        base = matched_baseline_summary["overall"]
+        adjusted = band_summary["overall"]
+        if log_summary and base["samples"] and adjusted["samples"]:
+            wape_delta = (
+                float(adjusted["wape_pct"]) - float(base["wape_pct"])
+                if adjusted["wape_pct"] is not None and base["wape_pct"] is not None
+                else None
+            )
             LOG.info(
-                "CH forecast accuracy heating-active: raw=%d samples=%d days=%d evidence=%s bias=%skWh MAE=%skWh WAPE=%s%%",
-                heating["raw_observations"],
-                heating["samples"],
-                heating["distinct_days"],
-                heating["evidence"],
-                _fmt_metric(heating["mean_bias_kwh"]),
-                _fmt_metric(heating["mae_kwh"]),
-                _fmt_metric(heating["wape_pct"]),
+                "CH forecast model comparison (matched targets): baseline_MAE=%skWh band_adjusted_MAE=%skWh delta=%+.4fkWh baseline_WAPE=%s%% band_adjusted_WAPE=%s%% delta=%spp baseline_bias=%skWh band_adjusted_bias=%skWh",
+                _fmt_metric(base["mae_kwh"]),
+                _fmt_metric(adjusted["mae_kwh"]),
+                float(adjusted["mae_kwh"]) - float(base["mae_kwh"]),
+                _fmt_metric(base["wape_pct"]),
+                _fmt_metric(adjusted["wape_pct"]),
+                _fmt_metric(wape_delta),
+                _fmt_metric(base["mean_bias_kwh"]),
+                _fmt_metric(adjusted["mean_bias_kwh"]),
             )
     except Exception as exc:
         LOG.warning("Could not publish CH forecast accuracy diagnostics: %s", exc)
@@ -544,6 +631,7 @@ def _complete_ch_observations(client: HorizonHAClient, store: legacy.Store, cfg,
             ch_energy_entity=cfg.ch_energy_entity,
             outdoor_temperature_entity=cfg.outdoor_temperature_entity,
             now=datetime.now(tz),
+            tables=(BASELINE_TABLE, BAND_ADJUSTED_TABLE),
         )
     except Exception as exc:
         LOG.warning("Could not complete CH forecast validation observations: %s", exc)
