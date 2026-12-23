@@ -73,6 +73,16 @@ class DB:
         )
         self.conn.commit()
 
+    def set_many(self, values):
+        if not self.ok:
+            return
+        now = datetime.now(timezone.utc).isoformat()
+        self.conn.executemany(
+            "INSERT INTO kv(key,value,updated_at) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at",
+            ((key, json.dumps(value), now) for key, value in values.items()),
+        )
+        self.conn.commit()
+
     def prune(self, now):
         if not self.ok:
             return

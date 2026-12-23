@@ -1,3 +1,5 @@
+from datetime import datetime, timedelta, timezone
+
 from overnight_charge_feedback import (
     EARLY_FULL_THRESHOLD_MINUTES,
     MAX_MINUTES,
@@ -6,7 +8,7 @@ from overnight_charge_feedback import (
     regular_full_target_plan,
 )
 from controller_overnight_feedback import OvernightChargeFeedback
-from datetime import datetime, timedelta, timezone
+from controller_db import DB
 
 
 class MemoryDB:
@@ -21,14 +23,24 @@ class MemoryDB:
     def set(self, key, value):
         self.values[key] = value
 
+    def set_many(self, values):
+        self.values.update(values)
+
 
 class FeedbackController(OvernightChargeFeedback):
     LOG = type("Log", (), {"info": lambda *_args: None})()
 
-    def __init__(self, values, prior):
+    def __init__(self, values, prior=None, now=None):
         self.db = MemoryDB(values)
         self.c = {"sample_interval_seconds": 30}
         self.last_sample = prior
+        self._now = now
+
+    def now(self):
+        return self._now
+
+    def calibration_state(self):
+        return "normal"
 
 
 def test_feedback_steps_up_and_down_by_one_minute():
@@ -61,7 +73,7 @@ def test_feedback_only_applies_to_ordinary_full_target_overnight_plans():
     )
 
 
-def test_fresh_cutoff_miss_steps_allowance_up_once():
+def test_missed_full_is_recorded_after_cutoff_without_another_soc_read():
     end = datetime(2026, 12, 22, 5, 30, tzinfo=timezone.utc)
     controller = FeedbackController(
         {"overnight_charge_duration_allowance_minutes": 4,
@@ -69,52 +81,65 @@ def test_fresh_cutoff_miss_steps_allowance_up_once():
              "start": (end - timedelta(hours=6)).isoformat(),
              "end": end.isoformat(), "eligible": True,
          }},
-        (end - timedelta(seconds=20), 99, None),
     )
-    now = end + timedelta(seconds=20)
-    controller.update_overnight_charge_feedback(now, 99, now.isoformat())
+    now = end + timedelta(hours=3)
+    controller.update_overnight_charge_feedback(now, None)
     assert controller.db.get("overnight_charge_duration_allowance_minutes") == 5
-    controller.update_overnight_charge_feedback(now, 99, now.isoformat())
+    assert controller.db.get("overnight_charge_feedback_pending")["processed"]
+    controller.update_overnight_charge_feedback(now, None)
     assert controller.db.get("overnight_charge_duration_allowance_minutes") == 5
 
 
-def test_early_full_steps_allowance_down_and_unchanged_cutoff_soc_counts():
+def test_full_soc_observation_counts_even_with_unchanged_entity_timestamp():
     end = datetime(2026, 12, 22, 5, 30, tzinfo=timezone.utc)
-    early = FeedbackController(
+    start = end - timedelta(hours=6)
+    controller = FeedbackController(
         {"overnight_charge_duration_allowance_minutes": 4,
          "overnight_charge_feedback_pending": {
-             "start": (end - timedelta(hours=6)).isoformat(),
-             "end": end.isoformat(), "eligible": True,
-             "reached_100_at": (end - timedelta(minutes=20)).isoformat(),
-         }},
-        (end - timedelta(seconds=20), 99, None),
-    )
-    now = end + timedelta(seconds=20)
-    early.update_overnight_charge_feedback(now, 99, now.isoformat())
-    assert early.db.get("overnight_charge_duration_allowance_minutes") == 3
-
-    unchanged = FeedbackController(
-        {"overnight_charge_duration_allowance_minutes": 4,
-         "overnight_charge_feedback_pending": {
-             "start": (end - timedelta(hours=6)).isoformat(),
+             "start": start.isoformat(),
              "end": end.isoformat(), "eligible": True,
          }},
-        None,
     )
-    unchanged.update_overnight_charge_feedback(now, 99, (now - timedelta(minutes=5)).isoformat())
-    assert unchanged.db.get("overnight_charge_duration_allowance_minutes") == 5
+    reached = end - timedelta(minutes=20)
+    controller.update_overnight_charge_feedback(reached, 100, (start - timedelta(hours=2)).isoformat())
+    assert controller.db.get("overnight_charge_feedback_pending")["reached_100_at"] == reached.isoformat()
+    controller.update_overnight_charge_feedback(end + timedelta(hours=3), 99, None)
+    assert controller.db.get("overnight_charge_duration_allowance_minutes") == 3
 
 
-def test_cutoff_soc_older_than_six_hours_is_rejected():
+def test_next_window_plan_does_not_lose_unprocessed_miss():
     end = datetime(2026, 12, 22, 5, 30, tzinfo=timezone.utc)
+    now = end + timedelta(hours=3)
     controller = FeedbackController(
         {"overnight_charge_duration_allowance_minutes": 4,
          "overnight_charge_feedback_pending": {
              "start": (end - timedelta(hours=6)).isoformat(),
              "end": end.isoformat(), "eligible": True,
          }},
-        None,
+        now=now,
     )
-    now = end + timedelta(seconds=20)
-    controller.update_overnight_charge_feedback(now, 99, (now - timedelta(hours=7)).isoformat())
-    assert controller.db.get("overnight_charge_duration_allowance_minutes") == 4
+    next_start = end + timedelta(hours=17, minutes=30)
+    next_end = next_start + timedelta(hours=7)
+    controller.record_overnight_charge_feedback_plan({
+        "operation": {"mode": "maximise_export"},
+        "charge": {"target_soc": 100},
+        "offpeak": {"start": next_start.isoformat(), "end": next_end.isoformat()},
+    })
+    assert controller.db.get("overnight_charge_duration_allowance_minutes") == 5
+    assert controller.db.get("overnight_charge_feedback_pending")["end"] == next_end.isoformat()
+
+
+def test_feedback_result_and_processed_marker_persist_together(tmp_path):
+    db = DB(tmp_path / "controller.db")
+    db.open()
+    try:
+        db.set_many({
+            "overnight_charge_duration_allowance_minutes": 5,
+            "overnight_charge_feedback_pending": {"eligible": True, "processed": True},
+        })
+        assert db.get("overnight_charge_duration_allowance_minutes") == 5
+        assert db.get("overnight_charge_feedback_pending") == {
+            "eligible": True, "processed": True,
+        }
+    finally:
+        db.close()
