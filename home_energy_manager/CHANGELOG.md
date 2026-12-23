@@ -1,5 +1,9 @@
 # Release notes
 
+## 0.1.146
+
+- Overnight charge feedback now adjusts from whether 100% SOC was observed during the regular cheap window. It no longer depends on a fresh cutoff SOC read or a narrow post-cutoff processing window.
+
 ## 0.1.145
 
 - Added shadow ASHP forecasts using learned outdoor-temperature-band kWh/DD rates, with per-band training evidence and matched-target accuracy comparisons against the existing forecast.
