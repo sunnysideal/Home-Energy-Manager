@@ -179,7 +179,6 @@ options:
       ssl: false
       discovery_prefix: homeassistant
       topic_prefix: home_energy_manager
-      migrate_legacy_states: true
 schema:
   energy_strategy:
     operation_mode: list(maximise_export|minimise_export|export_generated|forecast_only|axle_only)
@@ -342,4 +341,3 @@ schema:
       ssl: bool
       discovery_prefix: str
       topic_prefix: str
-      migrate_legacy_states: bool

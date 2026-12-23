@@ -10,13 +10,11 @@ def publisher(component="home_forecaster"):
     obj.model = "Test Model"
     obj.sw_version = "0.1.37"
     obj.ha_token = ""
-    obj.cfg = {"migrate_legacy_states": True}
+    obj.cfg = {}
     obj.enabled = True
     obj.available = True
     obj._client = object()
     obj._discovered = set()
-    obj._legacy_removed = set()
-    obj._legacy_discovery_removed = set()
     obj.discovery_prefix = "homeassistant"
     obj.topic_prefix = "home_energy_manager"
     obj.availability_topic = f"home_energy_manager/{component}/availability"
@@ -33,10 +31,9 @@ def test_package_api_entities_have_component_independent_unique_ids():
     assert PERMANENT_SENSOR_UNIQUE_IDS == expected
 
 
-def test_permanent_entity_removes_old_discovery_and_publishes_new_identity(monkeypatch):
+def test_permanent_entity_publishes_current_identity_without_legacy_cleanup(monkeypatch):
     pub = publisher()
     writes = []
-    monkeypatch.setattr(pub, "_delete_legacy_rest_state", lambda entity_id: None)
     monkeypatch.setattr(pub, "_publish_raw", lambda topic, payload, retain=True: writes.append((topic, payload, retain)))
 
     assert pub.publish_sensor(
@@ -45,9 +42,8 @@ def test_permanent_entity_removes_old_discovery_and_publishes_new_identity(monke
         {"friendly_name": "Home Energy Forecast"},
     ) is True
 
-    old_topic = "homeassistant/sensor/home_energy_manager_home_forecaster/home_energy_forecast/config"
     new_topic = "homeassistant/sensor/home_energy_manager_home_energy_forecast/config"
-    assert writes[0] == (old_topic, "", True)
+    assert all(payload for _, payload, _ in writes)
     config_write = next(item for item in writes if item[0] == new_topic)
     payload = json.loads(config_write[1])
     assert payload["unique_id"] == "home_energy_manager_home_energy_forecast"
@@ -57,7 +53,6 @@ def test_permanent_entity_removes_old_discovery_and_publishes_new_identity(monke
 def test_non_api_sensor_keeps_existing_component_scoped_identity(monkeypatch):
     pub = publisher("controller")
     writes = []
-    monkeypatch.setattr(pub, "_delete_legacy_rest_state", lambda entity_id: None)
     monkeypatch.setattr(pub, "_publish_raw", lambda topic, payload, retain=True: writes.append((topic, payload, retain)))
 
     entity_id = "sensor.home_energy_manager_battery_learning"

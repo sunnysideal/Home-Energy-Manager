@@ -6,8 +6,6 @@ import os
 import ssl
 import threading
 from typing import Any
-from urllib.error import HTTPError
-from urllib.parse import quote
 from urllib.request import Request, urlopen
 
 LOG = logging.getLogger("home_energy_manager.mqtt")
@@ -51,8 +49,6 @@ class MQTTPublisher:
         self.available = False
         self._client = None
         self._discovered: set[str] = set()
-        self._legacy_removed: set[str] = set()
-        self._legacy_discovery_removed: set[str] = set()
         self.discovery_prefix = str(self.cfg.get("discovery_prefix") or "homeassistant").strip("/")
         self.topic_prefix = str(self.cfg.get("topic_prefix") or "home_energy_manager").strip("/")
         self.availability_topic = f"{self.topic_prefix}/{self.component}/availability"
@@ -169,49 +165,17 @@ class MQTTPublisher:
         if getattr(info, "rc", 0) != 0:
             raise RuntimeError(f"MQTT publish failed rc={info.rc} topic={topic}")
 
-    def _delete_legacy_rest_state(self, entity_id: str) -> None:
-        if entity_id in self._legacy_removed:
-            return
-        self._legacy_removed.add(entity_id)
-        if not bool(self.cfg.get("migrate_legacy_states", True)) or not self.ha_token:
-            return
-        req = Request(
-            f"http://supervisor/core/api/states/{quote(entity_id, safe='._')}",
-            headers={"Authorization": f"Bearer {self.ha_token}"},
-            method="DELETE",
-        )
-        try:
-            with urlopen(req, timeout=5):
-                pass
-            LOG.info("%s: removed legacy REST state %s before MQTT discovery", self.component, entity_id)
-        except HTTPError as exc:
-            if exc.code != 404:
-                LOG.debug("%s: legacy state cleanup for %s returned HTTP %s", self.component, entity_id, exc.code)
-        except Exception as exc:
-            LOG.debug("%s: legacy state cleanup for %s skipped: %s", self.component, entity_id, exc)
-
-    def _discovery_identity(self, entity_id: str, object_id: str) -> tuple[str, str, str | None]:
-        """Return unique_id, discovery topic, and obsolete discovery topic if any."""
+    def _discovery_identity(self, entity_id: str, object_id: str) -> tuple[str, str]:
+        """Return the stable unique_id and discovery topic for a sensor."""
         permanent = PERMANENT_SENSOR_UNIQUE_IDS.get(entity_id)
-        legacy_topic = f"{self.discovery_prefix}/sensor/home_energy_manager_{self.component}/{object_id}/config"
         if permanent:
             # Home Assistant recommends object_id=unique_id with no node_id.  More
             # importantly, this identity no longer changes when code moves between
             # Home Energy Manager components.
             topic = f"{self.discovery_prefix}/sensor/{permanent}/config"
-            return permanent, topic, legacy_topic
-        return f"home_energy_manager_{self.component}_{object_id}", legacy_topic, None
-
-    def _remove_legacy_discovery(self, entity_id: str, legacy_topic: str | None, new_topic: str) -> None:
-        if not legacy_topic or legacy_topic == new_topic or entity_id in self._legacy_discovery_removed:
-            return
-        self._legacy_discovery_removed.add(entity_id)
-        if not bool(self.cfg.get("migrate_legacy_states", True)):
-            return
-        # An empty retained discovery payload removes the old MQTT component. This
-        # lets the new permanent unique_id claim the requested default_entity_id.
-        self._publish_raw(legacy_topic, "", retain=True)
-        LOG.info("%s: removed obsolete MQTT discovery identity for %s", self.component, entity_id)
+            return permanent, topic
+        topic = f"{self.discovery_prefix}/sensor/home_energy_manager_{self.component}/{object_id}/config"
+        return f"home_energy_manager_{self.component}_{object_id}", topic
 
     def publish_sensor(self, entity_id: str, state: Any, attributes: dict[str, Any]) -> bool:
         """Publish a sensor through HA MQTT Discovery.
@@ -227,11 +191,9 @@ class MQTTPublisher:
         object_id = entity_id.split(".", 1)[1]
         state_topic = f"{self.topic_prefix}/{self.component}/{object_id}/state"
         attrs_topic = f"{self.topic_prefix}/{self.component}/{object_id}/attributes"
-        unique_id, discovery_topic, legacy_discovery_topic = self._discovery_identity(entity_id, object_id)
+        unique_id, discovery_topic = self._discovery_identity(entity_id, object_id)
 
         if entity_id not in self._discovered:
-            self._delete_legacy_rest_state(entity_id)
-            self._remove_legacy_discovery(entity_id, legacy_discovery_topic, discovery_topic)
             name = str(attributes.get("friendly_name") or object_id.replace("_", " ").title())
             payload: dict[str, Any] = {
                 "name": name,
