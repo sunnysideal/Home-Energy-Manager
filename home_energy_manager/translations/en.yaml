@@ -498,6 +498,3 @@ configuration:
           topic_prefix:
             name: Topic prefix
             description: Base MQTT topic used by Home Energy Manager. Normally leave this as home_energy_manager.
-          migrate_legacy_states:
-            name: Clean obsolete MQTT identities
-            description: Allow cleanup of obsolete Home Energy Manager discovery/state identities when publishing current entities.
