@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import math
 import sqlite3
 from datetime import datetime, timedelta
@@ -22,10 +23,27 @@ RELIABLE_SAMPLES = 48
 RELIABLE_DAYS = 3
 BASELINE_TABLE = "ch_forecast_observations"
 BAND_ADJUSTED_TABLE = "ch_forecast_band_adjusted_observations"
+DEGREE_DAY_TABLE = "ch_forecast_degree_day_observations"
+ROLLING_DEGREE_DAY_TABLE = "ch_forecast_rolling_degree_day_observations"
+
+
+def record_model_diagnostics(db, issued_at, diagnostics):
+    """Retain the daily model inputs and fallback decisions available at issuance."""
+    with db:
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS ch_forecast_model_issues (
+                issued_at TEXT PRIMARY KEY,
+                diagnostics TEXT NOT NULL
+            )
+        """)
+        db.execute("INSERT OR IGNORE INTO ch_forecast_model_issues VALUES (?,?)",
+                   (_iso(issued_at), json.dumps(diagnostics, allow_nan=False)))
+        db.execute("DELETE FROM ch_forecast_model_issues WHERE issued_at < ?",
+                   (_iso(issued_at - timedelta(days=DEFAULT_WINDOW_DAYS + 2)),))
 
 
 def _table_name(table: str) -> str:
-    if table not in {BASELINE_TABLE, BAND_ADJUSTED_TABLE}:
+    if table not in {BASELINE_TABLE, BAND_ADJUSTED_TABLE, DEGREE_DAY_TABLE, ROLLING_DEGREE_DAY_TABLE}:
         raise ValueError(f"unsupported CH forecast validation table: {table}")
     return table
 
@@ -64,6 +82,8 @@ def ensure_schema(db: sqlite3.Connection, table: str = BASELINE_TABLE) -> None:
             error_kwh REAL,
             completed_at TEXT,
             data_quality TEXT,
+            ch_model TEXT,
+            recovery_window TEXT,
             PRIMARY KEY (issued_at, target_start)
         )
         """
@@ -76,6 +96,10 @@ def ensure_schema(db: sqlite3.Connection, table: str = BASELINE_TABLE) -> None:
         f"CREATE INDEX IF NOT EXISTS idx_{table}_pending "
         f"ON {table}(actual_ch_kwh, target_end)"
     )
+    columns = {row[1] for row in db.execute(f"PRAGMA table_info({table})")}
+    for name in ("ch_model", "recovery_window"):
+        if name not in columns:
+            db.execute(f"ALTER TABLE {table} ADD COLUMN {name} TEXT")
     db.commit()
 
 
@@ -90,6 +114,9 @@ def record_published_forecast(
     summer_mode_above_c: float | None,
     forecast_status: str,
     table: str = BASELINE_TABLE,
+    active_slot: bool = False,
+    model_labels: dict | None = None,
+    recovery_windows: dict | None = None,
 ) -> int:
     table = _table_name(table)
     ensure_schema(db, table)
@@ -107,9 +134,9 @@ def record_published_forecast(
         if start.tzinfo is None or not math.isfinite(ch_kwh):
             continue
         horizon = (start - issued_at).total_seconds() / 3600.0
-        if horizon < 0:
-            continue
         end = start + interval
+        if horizon < 0 and (not active_slot or end <= issued_at):
+            continue
         def finite_or_none(value: Any) -> float | None:
             try:
                 number = float(value)
@@ -133,6 +160,8 @@ def record_published_forecast(
                 finite_or_none(winter_mode_below_c),
                 finite_or_none(summer_mode_above_c),
                 str(forecast_status),
+                (model_labels or {}).get(_iso(start)),
+                (recovery_windows or {}).get(_iso(start)),
             )
         )
     if not rows:
@@ -145,8 +174,8 @@ def record_published_forecast(
                 issued_at,target_start,target_end,horizon_hours,forecast_ch_kwh,
                 forecast_temperature_c,forecast_degree_days,coefficient_kwh_per_dd,
                 forecast_heating_mode,forecast_heating_enabled,dhw_active,
-                winter_mode_below_c,summer_mode_above_c,forecast_status
-            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                winter_mode_below_c,summer_mode_above_c,forecast_status,ch_model,recovery_window
+            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             """,
             rows,
         )
@@ -382,6 +411,67 @@ def _evidence(samples: int, days: int) -> str:
     if samples >= OBSERVATIONAL_SAMPLES and days >= OBSERVATIONAL_DAYS:
         return "observational"
     return "insufficient"
+
+
+def matched_model_summary(db: sqlite3.Connection, *, now: datetime) -> dict[str, Any]:
+    """Score the common issue/target pairs for all three CH forecasts."""
+    for table in (BASELINE_TABLE, DEGREE_DAY_TABLE, ROLLING_DEGREE_DAY_TABLE):
+        ensure_schema(db, table)
+    raw = db.execute(f"""
+        SELECT a.issued_at,a.target_start,a.target_end,a.horizon_hours,a.actual_ch_kwh,
+               a.forecast_ch_kwh,d.forecast_ch_kwh,r.forecast_ch_kwh,a.ch_model,a.recovery_window
+        FROM {BASELINE_TABLE} a
+        JOIN {DEGREE_DAY_TABLE} d USING (issued_at,target_start)
+        JOIN {ROLLING_DEGREE_DAY_TABLE} r USING (issued_at,target_start)
+        WHERE a.actual_ch_kwh IS NOT NULL AND a.data_quality='complete'
+          AND a.completed_at >= ? AND a.completed_at <= ?
+    """, (_iso(now - timedelta(days=DEFAULT_WINDOW_DAYS)), _iso(now))).fetchall()
+    rows = [
+        {"issued": issue, "target": start, "end": end, "horizon": lead, "actual": actual,
+         "forecasts": (active, old, rolling), "model": model, "recovery": recovery,
+         "day": _parse_dt(start).astimezone(now.tzinfo).date()}
+        for issue, start, end, lead, actual, active, old, rolling, model, recovery in raw
+    ]
+    buckets = (("active_slot", -0.5, 0.0, -0.25), *HORIZON_BUCKETS)
+    result = {}
+    for name, lower, upper, checkpoint in buckets:
+        selected, count = _one_per_target_for_horizon(rows, lower=lower, upper=upper, checkpoint=checkpoint)
+        days, recovery_windows = {}, {}
+        for row in selected:
+            days.setdefault(row["day"], []).append(row)
+            if row["recovery"] is not None:
+                recovery_windows.setdefault(row["recovery"], []).append(row)
+        complete_days = []
+        for day, group in days.items():
+            start = datetime.combine(day, datetime.min.time(), tzinfo=now.tzinfo)
+            end = datetime.combine(day + timedelta(days=1), datetime.min.time(), tzinfo=now.tzinfo)
+            duration = end.timestamp() - start.timestamp()
+            covered = sum(_parse_dt(r["end"]).timestamp() - _parse_dt(r["target"]).timestamp() for r in group)
+            if covered == duration:
+                complete_days.append(group)
+        complete_recoveries = [group for group in recovery_windows.values() if len(group) == 6]
+        scores = {}
+        for i, variant in enumerate(("active", "production_degree_day", "rolling_seven_day")):
+            errors = [r["forecasts"][i] - r["actual"] for r in selected]
+            daily_errors = [abs(sum(r["forecasts"][i] - r["actual"] for r in group)) for group in complete_days]
+            recovery_errors = [
+                abs(sum(r["forecasts"][i] - r["actual"] for r in group)) for group in complete_recoveries
+            ]
+            scores[variant] = {
+                "forecast_kwh": round(sum(r["forecasts"][i] for r in selected), 4),
+                "total_bias_kwh": round(sum(errors), 4) if errors else None,
+                "half_hour_mae_kwh": round(sum(map(abs, errors)) / len(errors), 4) if errors else None,
+                "daily_mae_kwh": round(sum(daily_errors) / len(daily_errors), 4) if daily_errors else None,
+                "recovery_mae_kwh": round(sum(recovery_errors) / len(recovery_errors), 4) if recovery_errors else None,
+            }
+        result[name] = {
+            "raw_observations": count, "matched_slots": len(selected),
+            "heat_cop_slots": sum(r["model"] == "heat_demand_divided_by_cop" for r in selected),
+            "complete_days": len(complete_days), "recovery_windows": len(complete_recoveries),
+            "actual_kwh": round(sum(r["actual"] for r in selected), 4), "models": scores,
+        }
+    return {"matched_slots": len({r["target"] for r in rows}), "error_definition": "forecast_minus_actual",
+            "horizons": result}
 
 
 def accuracy_summary(
