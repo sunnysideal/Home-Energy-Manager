@@ -1,10 +1,10 @@
 # ASHP Energy Forecaster v0.2.0
 
-Forecasts both space-heating (CH) and domestic hot water (DHW) electricity. DHW has priority: any 30-minute slot with forecast DHW activity has CH set to zero, and missed CH is not carried forward. The detailed forecast exposes `ch_kwh`, `dhw_kwh`, `energy_kwh`, and `dhw_active`.
+Forecasts both space-heating (CH) and domestic hot water (DHW) electricity. DHW has priority: any 30-minute slot with forecast DHW activity has CH set to zero. The detailed forecast exposes `ch_kwh`, `dhw_kwh`, `energy_kwh`, and `dhw_active`.
 
 # ASHP Energy Forecaster
 
-A small Home Assistant add-on that forecasts space-heating electrical energy from an hourly weather forecast using a heating-degree-day model.
+The default CH forecast divides predicted delivered space heat by predicted COP. It learns from the past 14 completed days using the delivered-heat and CH electricity meters, outdoor temperature, wind speed, and PV power. Hourly weather and Solcast provide future inputs. Comfort/Eco weights distribute the daily CH budget around DHW priority; dedicated recovery weighting is disabled. The degree-day model described below supplies the forecast when the fit or required inputs are unavailable. Existing forecast entity IDs are used for both models.
 
 ## Default inputs
 

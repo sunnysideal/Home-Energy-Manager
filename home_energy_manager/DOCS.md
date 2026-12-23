@@ -241,7 +241,7 @@ Defaults include:
 - degree-day base: 15.5 °C;
 - fallback winter/summer thresholds: 11/12 °C;
 - initial coefficient: 1.55 kWh/DD;
-- 30-day CH training window;
+- 14-day heat-demand and COP training window; 30-day degree-day fallback training window;
 - 48-hour forecast horizon;
 - 30-minute ASHP output slots;
 - 15-minute refresh interval;
@@ -249,6 +249,8 @@ Defaults include:
 - 5-minute DHW thermal sampling.
 
 The threshold values in this advanced section are fallbacks; the live summer-mode threshold entities are preferred when available.
+
+The CH model needs recorded history for the configured space-heating electricity meter (kWh) and outdoor temperature (°C), plus `sensor.ashp_thermal_energy_meter_ch` (cumulative delivered heat in Wh), `sensor.openweathermap_wind_speed` (wind speed), and `sensor.givtcp_ch2423g299_pv_power` (instantaneous PV watts). Keep at least 14 days of these entities in Recorder. The weather entity must provide hourly temperature and wind, and the configured Solcast entities must provide detailed half-hour PV forecasts. Missing or unusable coverage selects the degree-day forecast for the affected day. The schedule distinguishes Comfort from Eco; there is no separate post-setback recovery boost.
 
 ### Battery learning
 
@@ -292,6 +294,8 @@ Useful entities include:
 - `sensor.ashp_dhw_production_source`
 
 The detailed 48-hour forecast is exposed in the `forecast` attribute and contains half-hour rows including `ch_kwh`, `dhw_kwh`, temperature and heating state.
+
+Check `model` and `ch_fallback_reason` on the existing forecast entities to see whether heat demand ÷ COP or the degree-day fallback is in use. `ch_daily_models` shows the selection per local day when the fit is available, including the full-day CH budget before clipping to the displayed horizon. `sensor.ashp_ch_model_comparison` reports the active forecast, the schedule-aware degree-day forecast, and the rolling seven-day baseline on matched issued slots. It includes total bias, half-hour MAE, daily MAE for complete days, and recovery-window MAE where the schedule is available. The already-started slot has a separate score.
 
 `sensor.ashp_ch_forecast_mae` validates the CH electrical-energy forecast against completed measured CH energy. It stores every forecast as originally issued, then scores completed target slots without overweighting repeated refreshes: headline, heating-active and temperature-band metrics use the latest forecast before each target slot, while horizon metrics use one representative forecast per target nearest the midpoint checkpoint of each horizon band. The sensor state is rolling CH MAE in kWh; attributes include raw observation count, scored sample count, signed bias (`forecast - actual`), RMSE, WAPE, forecast-horizon buckets, a heating-active summary and dynamic outdoor-temperature bands. This is diagnostic only and does not alter the learned kWh/DD coefficient.
 

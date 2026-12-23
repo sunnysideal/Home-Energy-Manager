@@ -21,7 +21,7 @@ For a new installation:
 
 ### ASHP forecast
 
-Learns space-heating demand from historical central-heating energy and outdoor temperature. It also models domestic-hot-water demand from the configured DHW state, tank temperatures, target and schedule.
+Uses the past 14 days of delivered space heat, electricity, outdoor temperature, wind, and PV output to predict heat demand and heat-pump efficiency (COP). Hourly weather and Solcast then drive the existing ASHP forecast entities. The forecaster distributes space-heating electricity using Comfort/Eco schedule weights and gives domestic hot water priority. The degree-day model is used when history or forecast inputs are unusable. See `model`, `ch_fallback_reason`, and `ch_daily_models` in the forecast attributes, and `sensor.ashp_ch_model_comparison` for a matched comparison of issued forecasts.
 
 `sensor.ashp_weather_raw_mae` reports weather-forecast accuracy and shadow calibration diagnostics. Home Energy Manager learns a robust 30-day median temperature bias globally and for the 0–6h, 6–12h, 12–24h, 24–36h and 36–48h forecast horizons. Sparse horizon buckets fall back to the global correction, and learned corrections are limited to ±5°C. The sensor exposes raw MAE, shadow-corrected MAE, improvement percentage, sample counts and oldest/newest calibration samples.
 
@@ -35,7 +35,7 @@ The app log records the global/horizon summary plus three additional temperature
 
 All weather-bias learning remains diagnostic only. `calibration_applied` remains `false`, so neither the global/horizon correction nor any temperature-dependent candidate changes the production ASHP temperature forecast yet.
 
-`sensor.ashp_ch_forecast_mae` provides separate end-to-end CH electrical-energy validation. Each published 30-minute CH forecast is retained in the ASHP database and later compared with measured CH electrical energy for the same completed slot. Repeated refreshes do not overweight a target: headline, heating-active and temperature-band metrics use the latest forecast before the slot, while each horizon bucket scores one forecast per target nearest that bucket's midpoint checkpoint. Its state is rolling MAE in kWh; attributes include raw observation count, scored sample count, forecast-minus-actual bias, RMSE, WAPE, 0–6/6–12/12–24/24–36/36–48 hour horizon summaries, heating-active accuracy and the same dynamic temperature-band structure used by the weather diagnostics. These metrics are diagnostic only and do not change the production kWh/DD model.
+`sensor.ashp_ch_forecast_mae` scores the published 30-minute CH forecast against measured electricity for completed slots. Headline metrics use the latest forecast before the slot; each horizon bucket scores the issue nearest its midpoint. Its state is rolling MAE in kWh, with signed forecast-minus-actual bias, RMSE, WAPE, and horizon and temperature breakdowns in the attributes.
 
 The `sensor.ashp_forecast_band_adjusted_*` entities provide a parallel shadow forecast using learned kWh/DD rates by outdoor-temperature band. They use schedule-specific rates where supported, then pooled band rates, and fall back to the existing schedule coefficient when band evidence is sparse. The original forecast entities remain unchanged. `sensor.ashp_ch_band_adjusted_forecast_mae` scores the shadow against actual CH energy; the app log reports both models and a matched-target MAE/WAPE/bias comparison. Shadow scoring starts from deployment and does not rewrite earlier forecasts.
 
@@ -46,7 +46,7 @@ at the current time. The difference decays linearly to zero over
 `advanced.ashp_forecaster.weather_anchor_hours` (default **4 hours**;
 `0` disables it), using elapsed UTC time so DST transitions do not stretch it.
 The adjusted temperature feeds both the 13/14 °C heating-mode hysteresis
-(controller-configured thresholds) and CH degree-day demand; DHW and historical
+(controller-configured thresholds) and fallback CH degree-day demand; DHW and historical
 weather-bias training continue to use their existing input sources.
 
 The anchor is skipped if the outdoor measurement is missing/nonfinite, older

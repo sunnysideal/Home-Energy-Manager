@@ -51,6 +51,14 @@ class Config:
     dhw_schedule_prefix: str = "number.dhw_dhw_schedule_"
     dhw_history_days: int = 28
     dhw_activity_threshold_kwh: float = 0.2
+    ch_thermal_energy_entity: str = "sensor.ashp_thermal_energy_meter_ch"
+    ch_wind_speed_entity: str = "sensor.openweathermap_wind_speed"
+    ch_pv_power_entity: str = "sensor.givtcp_ch2423g299_pv_power"
+    ch_solcast_entities: tuple[str, ...] = (
+        "sensor.solcast_pv_forecast_forecast_today",
+        "sensor.solcast_pv_forecast_forecast_tomorrow",
+        "sensor.solcast_pv_forecast_forecast_day_3",
+    )
 
     @classmethod
     def load(cls) -> "Config":
@@ -1024,6 +1032,7 @@ def publish(
     tz: ZoneInfo,
     band_forecast: list[dict[str, Any]] | None = None,
     band_models: dict[str, dict] | None = None,
+    ch_diagnostics: dict | None = None,
 ) -> None:
     now = datetime.now(tz)
     next_30 = forecast[0]["energy_kwh"] if forecast else 0.0
@@ -1042,13 +1051,23 @@ def publish(
         "last_updated": now.isoformat(),
     }
 
-    def sensor(entity: str, state: float, name: str, extra: dict[str, Any] | None = None):
+    def sensor(entity: str, state: float, name: str, extra: dict[str, Any] | None = None, *, end=None):
         attrs = {
             "friendly_name": name,
             "unit_of_measurement": "kWh",
             "device_class": "energy",
             **common,
         }
+        if ch_diagnostics is not None and entity != "sensor.ashp_forecast_dhw_next_48h":
+            attrs.update(ch_diagnostics)
+            if end is not None and ch_diagnostics.get("ch_daily_models"):
+                dates = {slot["start"][:10] for slot in forecast if parse_dt(slot["start"]).timestamp() < end.timestamp()}
+                daily = {day: info for day, info in ch_diagnostics["ch_daily_models"].items() if day in dates}
+                models = {info["model"] for info in daily.values()}
+                reasons = {info["fallback_reason"] for info in daily.values() if "fallback_reason" in info}
+                if models:
+                    attrs.update(model=next(iter(models)) if len(models) == 1 else "mixed",
+                                 ch_daily_models=daily, ch_fallback_reason=",".join(sorted(reasons)) or None)
         if extra:
             attrs.update(extra)
         client.set_sensor(entity, round(state, 3), attrs)
@@ -1061,9 +1080,13 @@ def publish(
         }
         for slot in forecast
     ]
-    sensor("sensor.ashp_forecast_next_30m", next_30, "ASHP Forecast Next 30m")
-    sensor("sensor.ashp_forecast_remaining_today", sum_until(forecast, midnight), "ASHP Forecast Remaining Today")
-    sensor("sensor.ashp_forecast_next_24h", sum_until(forecast, next_24_end), "ASHP Forecast Next 24h", {"forecast": baseline_public_forecast})
+    first_slot_end = datetime.fromtimestamp(
+        parse_dt(forecast[0]["start"]).timestamp() + cfg.forecast_interval_minutes * 60, tz
+    ) if forecast else None
+    sensor("sensor.ashp_forecast_next_30m", next_30, "ASHP Forecast Next 30m", end=first_slot_end)
+    sensor("sensor.ashp_forecast_remaining_today", sum_until(forecast, midnight), "ASHP Forecast Remaining Today", end=midnight)
+    sensor("sensor.ashp_forecast_next_24h", sum_until(forecast, next_24_end), "ASHP Forecast Next 24h",
+           {"forecast": baseline_public_forecast}, end=next_24_end)
     sensor("sensor.ashp_forecast_next_48h", sum_until(forecast, next_48_end), "ASHP Forecast Next 48h", {"forecast": baseline_public_forecast})
     ch_48 = sum(float(slot.get("ch_kwh", 0.0)) for slot in forecast if parse_dt(slot["start"]).astimezone(timezone.utc) < next_48_end.astimezone(timezone.utc))
     dhw_48 = sum(float(slot.get("dhw_kwh", 0.0)) for slot in forecast if parse_dt(slot["start"]).astimezone(timezone.utc) < next_48_end.astimezone(timezone.utc))
@@ -1171,6 +1194,10 @@ def run_once(client: HAClient, store: Store, cfg: Config, tz: ZoneInfo) -> None:
         cfg.winter_mode_below_c,
     )
     band_models = getattr(client, "ch_temperature_band_models", None)
+    ch_diagnostics = None
+    select_ch_model = getattr(client, "select_ch_model", None)
+    if select_ch_model is not None:
+        forecast, ch_diagnostics = select_ch_model(cfg, forecast, tz)
     publish(
         client,
         cfg,
@@ -1181,11 +1208,14 @@ def run_once(client: HAClient, store: Store, cfg: Config, tz: ZoneInfo) -> None:
         tz,
         band_forecast,
         band_models,
+        ch_diagnostics,
     )
     total24 = sum(float(x["energy_kwh"]) for x in forecast[: int(24 * 60 / cfg.forecast_interval_minutes)])
     band_total24 = sum(float(x["energy_kwh"]) for x in band_forecast[: int(24 * 60 / cfg.forecast_interval_minutes)])
     LOG.info(
-        "Forecast published: coefficient=%.3f kWh/DD, training_days=%d, training_slots=%d, forecast_slots=%d, baseline_next_24h=%.2f kWh, band_adjusted_next_24h=%.2f kWh, delta=%+.2f kWh",
+        "Forecast published: CH model=%s fallback=%s, coefficient=%.3f kWh/DD, training_days=%d, training_slots=%d, forecast_slots=%d, active_next_24h=%.2f kWh, band_adjusted_next_24h=%.2f kWh, delta=%+.2f kWh",
+        (ch_diagnostics or {}).get("model", "heating_degree_days"),
+        (ch_diagnostics or {}).get("ch_fallback_reason") or "none",
         coefficient, training_days, training_slots, len(forecast), total24, band_total24, band_total24 - total24,
     )
 

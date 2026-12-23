@@ -427,6 +427,7 @@ def apply_canonical(runtime: dict[str, Any], canonical: dict[str, Any]) -> None:
     af["summer_mode_off_entity"] = hp.get("summer_mode_off", "")
     af["summer_mode_on_entity"] = hp.get("summer_mode_on", "")
     af["ch_schedule_prefix"] = hp.get("ch_schedule_prefix", "number.heatpump_heatpump_schedule_")
+    af["ch_solcast_entities"] = [hs[key] for key in ("solcast_today", "solcast_tomorrow", "solcast_day_3")]
     af["dhw_energy_entity"] = dhw.get("energy_total_kwh", "")
     af["dhw_mode_entity"] = dhw.get("mode", "")
     af["dhw_tank_temperature_entity"] = dhw.get("tank_temperature", "")

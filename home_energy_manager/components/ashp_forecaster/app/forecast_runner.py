@@ -17,15 +17,20 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import main as legacy
 from active_dd_training import build_training as build_active_dd_training
 from ashp_database import DB_STARTUP_RETRY_SECONDS, is_database_locked
-from ch_schedule import capture as capture_ch_schedule, publish_models as publish_ch_models
+from ch_schedule import capture as capture_ch_schedule, publish_models as publish_ch_models, state_for
 from common.forecast_slots import production_slot_start
+from ch_heat_cop import HeatCopForecaster
 from ch_forecast_validation import (
     BAND_ADJUSTED_TABLE,
     BASELINE_TABLE,
+    DEGREE_DAY_TABLE,
+    ROLLING_DEGREE_DAY_TABLE,
     accuracy_summary as ch_accuracy_summary,
     complete_pending_actuals as complete_pending_ch_actuals,
     ensure_schema as ensure_ch_validation_schema,
     record_published_forecast,
+    record_model_diagnostics,
+    matched_model_summary,
 )
 from dhw_production_selector import SelectionResult, select_dhw_forecast
 from temperature_bias import temperature_shadow_analysis
@@ -43,12 +48,39 @@ HEALTH_ENTITY = "sensor.ashp_forecast_health"
 WEATHER_SCORE_ENTITY = "sensor.ashp_weather_raw_mae"
 CH_SCORE_ENTITY = "sensor.ashp_ch_forecast_mae"
 CH_BAND_ADJUSTED_SCORE_ENTITY = "sensor.ashp_ch_band_adjusted_forecast_mae"
+CH_COMPARISON_ENTITY = "sensor.ashp_ch_model_comparison"
 THERMAL_REFRESH_WAIT_SECONDS = 8.0
 THERMAL_REFRESH_POLL_SECONDS = 0.25
 
 
 class DHWProductionUnavailable(RuntimeError):
     """Raised when authoritative thermal DHW cannot provide the production horizon."""
+
+
+def _recovery_windows(forecast, schedule, tz):
+    """Label recovery for validation without changing the published slot weights."""
+    if not schedule or not forecast:
+        return {}
+    step = timedelta(minutes=30)
+    start = legacy.parse_dt(forecast[0]["start"]).astimezone(timezone.utc)
+    last = legacy.parse_dt(forecast[-1]["start"]).astimezone(timezone.utc)
+    cursor = start - timedelta(hours=7)
+    setback_slots = 0
+    recovery_start = None
+    windows = {}
+    while cursor <= last:
+        local = cursor.astimezone(tz)
+        if state_for(schedule, local) == 0:
+            setback_slots += 1
+            recovery_start = None
+        else:
+            if setback_slots >= 8:
+                recovery_start = cursor
+            setback_slots = 0
+            if cursor >= start and recovery_start is not None and cursor - recovery_start < timedelta(hours=3):
+                windows[local.isoformat()] = recovery_start.isoformat()
+        cursor += step
+    return windows
 
 
 def _fallback_timezone_name() -> str:
@@ -85,6 +117,15 @@ class HorizonHAClient(legacy.HAClient):
         self.weather_observation_db = None
         self.ch_validation_db = None
         self.ch_forecast_interval_minutes = 30
+        self.heat_cop = HeatCopForecaster()
+        self.provider_weather = []
+        self.ch_issue = None
+
+    def select_ch_model(self, cfg, forecast, tz):
+        issued = datetime.now(tz)
+        active, diagnostics, rolling = self.heat_cop.apply(self, cfg, forecast, tz, issued)
+        self.ch_issue = (issued, forecast, rolling)
+        return active, diagnostics
 
     def set_sensor(self, entity_id: str, state, attributes: dict) -> None:
         super().set_sensor(entity_id, state, attributes)
@@ -100,9 +141,16 @@ class HorizonHAClient(legacy.HAClient):
         if validation_db is None or not isinstance(forecast, list):
             return
         try:
+            comparison = getattr(self, "ch_issue", None) if table == BASELINE_TABLE else None
+            issued = comparison[0] if comparison else datetime.now(self.tz)
+            daily = attributes.get("ch_daily_models", {})
+            labels = {
+                slot["start"]: daily.get(slot["start"][:10], {}).get("model", attributes.get("model"))
+                for slot in forecast
+            } if comparison else None
             stored = record_published_forecast(
                 validation_db,
-                issued_at=datetime.now(self.tz),
+                issued_at=issued,
                 forecast=forecast,
                 interval_minutes=int(getattr(self, "ch_forecast_interval_minutes", 30)),
                 coefficient_kwh_per_dd=attributes.get("kwh_per_degree_day"),
@@ -110,7 +158,38 @@ class HorizonHAClient(legacy.HAClient):
                 summer_mode_above_c=attributes.get("summer_mode_above_c"),
                 forecast_status=str(attributes.get("aggregate_status") or "healthy"),
                 table=table,
+                active_slot=comparison is not None,
+                model_labels=labels,
+                recovery_windows=_recovery_windows(forecast, getattr(self, "ch_schedule_bits", None), self.tz)
+                if comparison else None,
             )
+            if comparison:
+                _, degree_day, rolling = comparison
+                self.ch_issue = None
+                record_model_diagnostics(validation_db, issued, {
+                    key: attributes[key] for key in (
+                        "model", "ch_fallback_reason", "ch_daily_models", "ch_heat_cop_training_days",
+                    ) if key in attributes
+                })
+                variants = [(DEGREE_DAY_TABLE, degree_day)]
+                if rolling is not None:
+                    variants.append((ROLLING_DEGREE_DAY_TABLE, [
+                        {**slot, "ch_kwh": round(float(slot["degree_days"]) * rolling, 4)
+                         if slot["heating_enabled"] else 0.0}
+                        for slot in degree_day
+                    ]))
+                for variant, slots in variants:
+                    record_published_forecast(
+                        validation_db, issued_at=issued, forecast=slots,
+                        interval_minutes=self.ch_forecast_interval_minutes,
+                        coefficient_kwh_per_dd=rolling if variant == ROLLING_DEGREE_DAY_TABLE
+                        else attributes.get("kwh_per_degree_day"),
+                        winter_mode_below_c=attributes.get("winter_mode_below_c"),
+                        summer_mode_above_c=attributes.get("summer_mode_above_c"),
+                        forecast_status=str(attributes.get("aggregate_status") or "healthy"),
+                        table=variant,
+                        active_slot=True,
+                    )
             if stored:
                 LOG.debug("Stored %d published CH forecast validation rows", stored)
         except Exception as exc:
@@ -118,6 +197,7 @@ class HorizonHAClient(legacy.HAClient):
 
     def get_hourly_weather(self, entity_id: str):
         raw = super().get_hourly_weather(entity_id)
+        self.provider_weather = raw
         parsed: list[tuple[datetime, float]] = []
         for row in raw:
             try:
@@ -297,6 +377,14 @@ def _publish_degraded_ch_forecast(
     store.ensure_training_signature(cfg)
     coefficient, training_days, training_slots = legacy.build_training(client, store, cfg, tz)
     forecast = _build_ch_only_forecast(client, store, cfg, coefficient, tz)
+    ch_diagnostics = {}
+    select_ch_model = getattr(client, "select_ch_model", None)
+    if select_ch_model is not None:
+        # Allocate using the CH-only representation; keep the published DHW unknown.
+        ch_only = [{**row, "dhw_kwh": 0.0} for row in forecast]
+        forecast, ch_diagnostics = select_ch_model(cfg, ch_only, tz)
+        for row in forecast:
+            row["dhw_kwh"] = row["energy_kwh"] = None
     now = datetime.now(tz)
     next_48_end = (now.astimezone(timezone.utc) + timedelta(hours=48)).astimezone(tz)
     midnight = datetime.combine(now.date() + timedelta(days=1), datetime.min.time(), tzinfo=tz)
@@ -320,6 +408,7 @@ def _publish_degraded_ch_forecast(
         "dhw_reason": reason,
         "dhw_fallback_used": False,
         "last_updated": now.isoformat(),
+        **ch_diagnostics,
     }
 
     def unknown_energy_sensor(entity: str, name: str, extra: dict | None = None) -> None:
@@ -631,7 +720,7 @@ def _complete_ch_observations(client: HorizonHAClient, store: legacy.Store, cfg,
             ch_energy_entity=cfg.ch_energy_entity,
             outdoor_temperature_entity=cfg.outdoor_temperature_entity,
             now=datetime.now(tz),
-            tables=(BASELINE_TABLE, BAND_ADJUSTED_TABLE),
+            tables=(BASELINE_TABLE, BAND_ADJUSTED_TABLE, DEGREE_DAY_TABLE, ROLLING_DEGREE_DAY_TABLE),
         )
     except Exception as exc:
         LOG.warning("Could not complete CH forecast validation observations: %s", exc)
@@ -644,6 +733,15 @@ def _complete_ch_observations(client: HorizonHAClient, store: legacy.Store, cfg,
             missing,
         )
     _publish_ch_scores(client, store, cfg, tz, log_summary=bool(completed or invalid))
+    try:
+        summary = matched_model_summary(store.db, now=datetime.now(tz))
+        client.set_sensor(CH_COMPARISON_ENTITY, summary["matched_slots"], {
+            "friendly_name": "ASHP CH Matched Forecast Comparison",
+            "phase": "issued_forecast_validation",
+            **summary,
+        })
+    except Exception as exc:
+        LOG.warning("Could not publish matched CH forecast diagnostics: %s", exc)
 
 
 def _complete_weather_observations(client: HorizonHAClient, store: legacy.Store, cfg, tz: ZoneInfo) -> None:

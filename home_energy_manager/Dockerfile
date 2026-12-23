@@ -14,6 +14,7 @@ COPY components/ashp_forecaster/app/main.py /app/runtime/ashp_forecaster/main.py
 COPY components/ashp_forecaster/app/active_dd_training.py /app/runtime/ashp_forecaster/active_dd_training.py
 COPY components/ashp_forecaster/app/ashp_database.py /app/runtime/ashp_forecaster/ashp_database.py
 COPY components/ashp_forecaster/app/ch_schedule.py /app/runtime/ashp_forecaster/ch_schedule.py
+COPY components/ashp_forecaster/app/ch_heat_cop.py /app/runtime/ashp_forecaster/ch_heat_cop.py
 COPY components/ashp_forecaster/app/forecast_runner.py /app/runtime/ashp_forecaster/forecast_runner.py
 COPY components/ashp_forecaster/app/ch_forecast_validation.py /app/runtime/ashp_forecaster/ch_forecast_validation.py
 COPY components/ashp_forecaster/app/weather_observations.py /app/runtime/ashp_forecaster/weather_observations.py
