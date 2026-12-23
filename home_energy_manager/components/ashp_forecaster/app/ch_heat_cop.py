@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 from bisect import bisect_right
 from dataclasses import dataclass
@@ -17,6 +18,7 @@ MINIMUM_DAYS = 10
 MIN_COP, MAX_COP = 1.0, 7.0
 MODEL = "heat_demand_divided_by_cop"
 FALLBACK = "heating_degree_days"
+LOG = logging.getLogger("ashp_forecast")
 
 
 def number(value):
@@ -92,7 +94,7 @@ class History:
         return max(0.0, values[-1] - values[0])
 
 
-def read_history(client, entities, start, end):
+def history_units(client, entities):
     units = {}
     for quantity, entity in entities.items():
         try:
@@ -102,12 +104,18 @@ def read_history(client, entities, start, end):
         scale = unit_scale(attrs.get("unit_of_measurement"), quantity)
         if scale is not None:
             units[quantity] = scale
+    return units
+
+
+def read_history(client, entities, start, end, *, units=None):
+    if units is None:
+        units = history_units(client, entities)
     if not units:
         return {}
     raw = client.get_history_multi(list(dict.fromkeys(entities[q] for q in units)), start, end)
     return {
-        quantity: History(raw.get(entity, []), units[quantity], end)
-        for quantity, entity in entities.items() if units[quantity] is not None
+        quantity: History(raw.get(entities[quantity], []), scale, end)
+        for quantity, scale in units.items()
     }
 
 
@@ -167,21 +175,15 @@ def training_days(histories, first, today, tz):
     return result
 
 
-def rolling_rate(histories, today, tz):
+def rolling_day(histories, start, end):
     if not {"electricity", "temperature"} <= histories.keys():
         return None
     step = timedelta(minutes=30)
-    energy = degree_days = 0.0
-    for offset in range(7, 0, -1):
-        day = today - timedelta(days=offset)
-        start, end = midnight(day, tz), midnight(day + timedelta(days=1), tz)
-        e = histories["electricity"].delta(start, end)
-        temps = [histories["temperature"].average(at, at + step) for at in period_starts(start, end, step)]
-        if e is None or None in temps:
-            return None
-        energy += e
-        degree_days += sum(max(HDD_BASE - t, 0.0) for t in temps) / 48
-    return energy / degree_days if degree_days > 0 else None
+    electricity = histories["electricity"].delta(start, end)
+    temps = [histories["temperature"].average(at, at + step) for at in period_starts(start, end, step)]
+    if electricity is None or None in temps:
+        return None
+    return electricity, sum(max(HDD_BASE - t, 0.0) for t in temps) / 48
 
 
 def regression(x, y):
@@ -320,10 +322,61 @@ def allocate(total, weights):
 
 class HeatCopForecaster:
     def __init__(self):
-        self.training = []
         self.training_key = None
-        self.retry_at = None
-        self.rolling = None
+        self.completed_days = {}
+        self.rolling_days = {}
+        self.failed_days = {}
+
+    def refresh_training(self, client, entities, today, tz, now):
+        key = (tz.key, tuple(entities.items()))
+        if key != self.training_key:
+            self.training_key = key
+            self.completed_days.clear()
+            self.rolling_days.clear()
+            self.failed_days.clear()
+        requested = [today - timedelta(days=age) for age in range(TRAINING_DAYS, 0, -1)]
+        requested_days = set(requested)
+        for cache in (self.completed_days, self.rolling_days, self.failed_days):
+            for day in cache.keys() - requested_days:
+                del cache[day]
+        pending = [day for day in requested if day not in self.completed_days]
+        pending.sort(key=lambda day: self.failed_days.get(day, datetime.min.replace(tzinfo=UTC)))
+        reason = None
+        if pending:
+            units = history_units(client, entities)
+            if len(units) != len(entities):
+                reason = "missing_training_inputs_or_units"
+            if not {"electricity", "temperature"} <= units.keys():
+                pending = []
+            for day in pending:
+                following = day + timedelta(days=1)
+                start, end = midnight(day, tz), midnight(following, tz)
+                # Recorder may still be committing the boundary samples just after midnight.
+                if end + timedelta(minutes=2) > now:
+                    continue
+                if reason == "missing_training_inputs_or_units" and day in self.rolling_days:
+                    continue
+                try:
+                    hist = read_history(client, entities, start - timedelta(minutes=5), end, units=units)
+                except RuntimeError as exc:
+                    self.failed_days[day] = now
+                    LOG.warning("ASHP CH Recorder history request failed for %s: %s", day, exc)
+                    reason = "training_history_unavailable"
+                    # Publish with existing data instead of waiting through another API timeout.
+                    break
+                self.failed_days.pop(day, None)
+                self.rolling_days[day] = rolling_day(hist, start, end)
+                if len(units) == len(entities):
+                    fitted_days = training_days(hist, day, following, tz)
+                    self.completed_days[day] = fitted_days[0] if fitted_days else None
+        recent = [self.rolling_days.get(day) for day in requested[-7:]]
+        rolling = None
+        if all(d is not None for d in recent):
+            degree_days = sum(d[1] for d in recent)
+            if degree_days > 0:
+                rolling = sum(d[0] for d in recent) / degree_days
+        training = [self.completed_days[day] for day in requested if self.completed_days.get(day) is not None]
+        return training, rolling, reason
 
     def apply(self, client, cfg, forecast, tz, issued):
         now = issued.astimezone(UTC)
@@ -335,25 +388,11 @@ class HeatCopForecaster:
             "wind": cfg.ch_wind_speed_entity,
             "pv": cfg.ch_pv_power_entity,
         }
-        first = today - timedelta(days=TRAINING_DAYS)
-        key = (today, tz.key, tuple(entities.values()))
-        if key != self.training_key or (self.retry_at is not None and now >= self.retry_at):
-            try:
-                hist = read_history(client, entities, midnight(first, tz) - timedelta(hours=1), midnight(today, tz))
-                self.training = training_days(hist, first, today, tz)
-                self.rolling = rolling_rate(hist, today, tz)
-                self.training_reason = None if len(hist) == len(entities) else "missing_training_inputs_or_units"
-            except RuntimeError:
-                self.training = []
-                self.rolling = None
-                self.training_reason = "training_history_unavailable"
-            self.training_key = key
-            self.retry_at = now + timedelta(hours=2) if len(self.training) < MINIMUM_DAYS else None
-        model, reason = fit(self.training)
-        rolling = self.rolling
+        training, rolling, training_reason = self.refresh_training(client, entities, today, tz, now)
+        model, reason = fit(training)
         if model is None:
-            return forecast, {"model": FALLBACK, "ch_fallback_reason": self.training_reason or reason,
-                              "ch_heat_cop_training_days": len(self.training)}, rolling
+            return forecast, {"model": FALLBACK, "ch_fallback_reason": training_reason or reason,
+                              "ch_heat_cop_training_days": len(training)}, rolling
         try:
             attrs = client.get_state(cfg.weather_entity).get("attributes", {})
             wind_scale = unit_scale(attrs.get("wind_speed_unit"), "wind")
@@ -364,7 +403,7 @@ class HeatCopForecaster:
             pv = solcast_slots(client, cfg, now, tz)
         except RuntimeError:
             return forecast, {"model": FALLBACK, "ch_fallback_reason": "forecast_inputs_unavailable",
-                              "ch_heat_cop_training_days": len(self.training)}, rolling
+                              "ch_heat_cop_training_days": len(training)}, rolling
         try:
             past = read_history(client, {k: entities[k] for k in ("temperature", "wind", "pv")},
                                 midnight(today, tz) - timedelta(hours=1), now)
@@ -454,7 +493,7 @@ class HeatCopForecaster:
         return output, {
             "model": next(iter(models)) if len(models) == 1 else "mixed" if models else FALLBACK,
             "ch_fallback_reason": ",".join(sorted({v["fallback_reason"] for v in daily.values() if "fallback_reason" in v})) or None,
-            "ch_heat_cop_training_days": len(self.training),
+            "ch_heat_cop_training_days": len(training),
             "ch_daily_models": daily,
             "ch_recovery_enabled": False,
         }, rolling

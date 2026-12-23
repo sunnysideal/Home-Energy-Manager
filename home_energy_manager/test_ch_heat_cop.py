@@ -44,6 +44,68 @@ def test_fit_recovers_heat_and_cop_and_rejects_insufficient_and_singular_history
     assert ch.fit(constant_wind) == (None, "unusable_fit")
 
 
+def test_recorder_reads_daily_chunks_and_retries_only_unread_days(caplog):
+    tz = ZoneInfo("Europe/London")
+    today = date(2026, 12, 23)
+    issued = datetime(2026, 12, 23, 12, tzinfo=tz)
+    entities = {quantity: quantity for quantity in ("heat", "electricity", "temperature", "wind", "pv")}
+    units = {"heat": "Wh", "electricity": "kWh", "temperature": "°C", "wind": "km/h", "pv": "W"}
+    calls = []
+    failed_day = date(2026, 12, 12)
+
+    class Client:
+        def get_state(self, entity):
+            return {"attributes": {"unit_of_measurement": units[entity]}}
+
+        def get_history_multi(self, ids, start, end):
+            assert end - start == timedelta(days=1, minutes=5)
+            day = (start + timedelta(minutes=5)).date()
+            calls.append(day)
+            if day == failed_day and calls.count(day) == 1:
+                raise RuntimeError("Home Assistant API request timed out")
+            values = {"heat": [1000, 61000], "electricity": [100, 115],
+                      "temperature": [7], "wind": [20], "pv": [300]}
+            return {entity: [
+                {"last_changed": at.isoformat(), "state": str(value)}
+                for at, value in zip((start, end - timedelta(minutes=5)), values[entity])
+            ] for entity in ids}
+
+    model = ch.HeatCopForecaster()
+    client = Client()
+    training, rolling, reason = model.refresh_training(client, entities, today, tz, issued)
+    assert len(training) == 3
+    assert rolling is None
+    assert reason == "training_history_unavailable"
+    assert "2026-12-12: Home Assistant API request timed out" in caplog.text
+    training, rolling, reason = model.refresh_training(client, entities, today, tz, issued + timedelta(minutes=15))
+    assert len(training) == 14
+    assert rolling == pytest.approx(15 / 8.5)
+    assert reason is None
+    assert len(calls) == 15
+    assert calls.count(failed_day) == 2
+    assert calls[-1] == failed_day
+    model.refresh_training(client, entities, today, tz, issued + timedelta(minutes=30))
+    assert len(calls) == 15
+
+
+def test_history_skips_missing_entity_without_discarding_available_units():
+    class Client:
+        def get_state(self, entity):
+            if entity == "heat":
+                raise RuntimeError("sensor not available")
+            return {"attributes": {"unit_of_measurement": "°C"}}
+
+        def get_history_multi(self, ids, start, end):
+            assert ids == ["temp"]
+            return {"temp": [{"last_changed": start.isoformat(), "state": "8"}]}
+
+    start = datetime(2026, 12, 23, tzinfo=ch.UTC)
+    end = start + timedelta(minutes=30)
+    history = ch.read_history(Client(), {"heat": "heat", "temperature": "temp"}, start, end)
+    assert list(history) == ["temperature"]
+    assert history["temperature"].average(start, end) == 8
+
+
 def test_daily_allocation_and_day_specific_fallback_keep_public_slot_fields(monkeypatch):
     tz = ZoneInfo("Europe/London")
     issued = datetime(2026, 10, 25, tzinfo=tz)  # 50 half-hours on the day clocks go back.
