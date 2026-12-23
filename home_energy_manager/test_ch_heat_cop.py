@@ -12,7 +12,7 @@ from ch_forecast_validation import (
 )
 
 
-def test_history_rejects_resets_gaps_and_future_values():
+def test_observation_history_rejects_gaps_and_future_values():
     start = datetime(2026, 12, 23, tzinfo=ch.UTC)
     end = start + timedelta(hours=1)
     rows = [
@@ -20,10 +20,9 @@ def test_history_rejects_resets_gaps_and_future_values():
         {"last_changed": (start + timedelta(minutes=20)).isoformat(), "state": "5500"},
         {"last_changed": (end + timedelta(seconds=1)).isoformat(), "state": "50"},
     ]
-    assert ch.History(rows, ch.unit_scale("Wh", "heat"), end).delta(start, end) == pytest.approx(3.5)
-    for state in ("50", "unavailable"):
-        bad_rows = rows + [{"last_changed": (start + timedelta(minutes=40)).isoformat(), "state": state}]
-        assert ch.History(bad_rows, 0.001, end).delta(start, end) is None
+    assert ch.History(rows, 0.001, end).average(start, end) == pytest.approx((2 + 2 * 5.5) / 3)
+    bad_rows = rows + [{"last_changed": (start + timedelta(minutes=40)).isoformat(), "state": "unavailable"}]
+    assert ch.History(bad_rows, 0.001, end).average(start, end) is None
 
 
 def test_fit_recovers_heat_and_cop_and_rejects_insufficient_and_singular_history():
@@ -44,48 +43,57 @@ def test_fit_recovers_heat_and_cop_and_rejects_insufficient_and_singular_history
     assert ch.fit(constant_wind) == (None, "unusable_fit")
 
 
-def test_recorder_reads_daily_chunks_and_retries_only_unread_days(caplog):
+def test_recorder_statistics_retry_gaps_and_cache_complete_days(caplog):
     tz = ZoneInfo("Europe/London")
     today = date(2026, 12, 23)
     issued = datetime(2026, 12, 23, 12, tzinfo=tz)
-    entities = {quantity: quantity for quantity in ("heat", "electricity", "temperature", "wind", "pv")}
-    units = {"heat": "Wh", "electricity": "kWh", "temperature": "°C", "wind": "km/h", "pv": "W"}
+    entities = {quantity: quantity for quantity in (*ch.METERS, *ch.FEATURES)}
     calls = []
-    failed_day = date(2026, 12, 12)
+    missing = datetime(2026, 12, 12, 5, tzinfo=tz)
 
     class Client:
-        def get_state(self, entity):
-            return {"attributes": {"unit_of_measurement": units[entity]}}
-
-        def get_history_multi(self, ids, start, end):
-            assert end - start == timedelta(days=1, minutes=5)
-            day = (start + timedelta(minutes=5)).date()
-            calls.append(day)
-            if day == failed_day and calls.count(day) == 1:
+        def get_hourly_statistics(self, ids, start, end):
+            calls.append((start, end))
+            if len(calls) == 2:
                 raise RuntimeError("Home Assistant API request timed out")
-            values = {"heat": [1000, 61000], "electricity": [100, 115],
-                      "temperature": [7], "wind": [20], "pv": [300]}
-            return {entity: [
-                {"last_changed": at.isoformat(), "state": str(value)}
-                for at, value in zip((start, end - timedelta(minutes=5)), values[entity])
-            ] for entity in ids}
+            values = {"heat": 2.5, "electricity": 0.625, "temperature": 7, "wind": 20, "pv": 300}
+            return {name: [
+                {"start": at.timestamp() * 1000, "end": (at + ch.HOUR).timestamp() * 1000,
+                 "change" if name in ch.METERS else "mean": values[name]}
+                for at in ch.period_starts(start, end, ch.HOUR)
+                if not (len(calls) == 1 and name == "temperature" and at == missing)
+            ] for name in ids}
 
     model = ch.HeatCopForecaster()
     client = Client()
-    training, rolling, reason = model.refresh_training(client, entities, today, tz, issued)
-    assert len(training) == 3
-    assert rolling is None
-    assert reason == "training_history_unavailable"
-    assert "2026-12-12: Home Assistant API request timed out" in caplog.text
-    training, rolling, reason = model.refresh_training(client, entities, today, tz, issued + timedelta(minutes=15))
-    assert len(training) == 14
+    training, rolling, diagnostics, reason = model.refresh_training(client, entities, today, tz, issued)
+    assert len(training) == 13
     assert rolling == pytest.approx(15 / 8.5)
     assert reason is None
-    assert len(calls) == 15
-    assert calls.count(failed_day) == 2
-    assert calls[-1] == failed_day
-    model.refresh_training(client, entities, today, tz, issued + timedelta(minutes=30))
-    assert len(calls) == 15
+    assert diagnostics["ch_training_rejected_days"] == {
+        "2026-12-12": {"reason": "incomplete_hourly_statistics", "missing_hours": {"temperature": 1}}
+    }
+    training, rolling, diagnostics, reason = model.refresh_training(client, entities, today, tz, issued + timedelta(minutes=15))
+    assert len(training) == 13
+    assert rolling == pytest.approx(15 / 8.5)
+    assert reason == "training_statistics_unavailable"
+    assert "Home Assistant API request timed out" in caplog.text
+    training, rolling, diagnostics, reason = model.refresh_training(client, entities, today, tz, issued + timedelta(minutes=30))
+    assert len(training) == 14
+    assert reason is None
+    assert diagnostics["ch_training_rejected_days"] == {}
+    assert calls[-1] == (ch.midnight(missing.date(), tz) - ch.HOUR, ch.midnight(date(2026, 12, 13), tz))
+    model.refresh_training(client, entities, today, tz, issued + timedelta(minutes=45))
+    assert len(calls) == 3
+
+
+def test_interpolates_only_short_forecast_gaps():
+    at = datetime(2026, 12, 23, tzinfo=ch.UTC)
+    half = timedelta(minutes=30)
+    assert ch.points_at({at: 8, at + 2 * ch.HOUR: 4}, at + ch.HOUR) == 6
+    assert ch.points_at({at: 8, at + 3 * ch.HOUR: 4}, at + ch.HOUR) is None
+    assert ch.mean_solcast({at: 0, at + 2 * half: 20}, at + half, at + 2 * half) == 10
+    assert ch.mean_solcast({at: 0}, at + half, at + 2 * half) is None
 
 
 def test_history_skips_missing_entity_without_discarding_available_units():
@@ -117,6 +125,7 @@ def test_daily_allocation_and_day_specific_fallback_keep_public_slot_fields(monk
         for at in ch.period_starts(start, end + timedelta(hours=1), timedelta(hours=1))
     ]
     client.get_state = lambda _: {"attributes": {"temperature_unit": "°C", "wind_speed_unit": "km/h"}}
+    client.get_hourly_statistics = lambda *args: {}
     client.ch_schedule_bits = None
     monkeypatch.setattr(ch, "fit", lambda days: (((18, 0, 0, 0), (3, 0)), None))
     monkeypatch.setattr(ch, "read_history", lambda *args: {})
@@ -174,3 +183,38 @@ def test_issued_comparison_matches_only_common_issues_and_separates_active_slot(
         assert horizon["models"]["active"]["half_hour_mae_kwh"] == 0.1
         assert horizon["models"]["production_degree_day"]["total_bias_kwh"] == 0.4
         assert horizon["models"]["rolling_seven_day"]["total_bias_kwh"] == -0.1
+
+
+def test_daily_validation_does_not_stitch_different_issues():
+    db = sqlite3.connect(":memory:")
+    start = datetime(2026, 12, 23, tzinfo=ch.UTC)
+    step = timedelta(minutes=30)
+    end = start + timedelta(days=1)
+    slots = [{"start": at.isoformat(), "ch_kwh": 0.25} for at in ch.period_starts(start, end, step)]
+    tables = (BASELINE_TABLE, DEGREE_DAY_TABLE, ROLLING_DEGREE_DAY_TABLE)
+
+    def record(issued, forecast):
+        for table in tables:
+            record_published_forecast(
+                db, issued_at=issued, forecast=forecast, interval_minutes=30,
+                coefficient_kwh_per_dd=None, winter_mode_below_c=13, summer_mode_above_c=14,
+                forecast_status="healthy", table=table,
+            )
+
+    def backfill():
+        def history(entity, begin, finish):
+            return [{"state": 1 + i * 0.2 if entity == "electricity" else 8,
+                     "last_changed": (start + i * step).isoformat()} for i in range(49)]
+
+        complete_pending_actuals(db, get_history=history, ch_energy_entity="electricity",
+                                 outdoor_temperature_entity="temp", now=end, tables=tables)
+        return matched_model_summary(db, now=end)["daily"]["day_start_0_6h"]
+
+    record(start - 3 * ch.HOUR, slots[:24])
+    record(start - 2 * ch.HOUR, slots[24:])
+    assert backfill()["complete_days"] == 0
+
+    record(start - 4 * ch.HOUR, slots)
+    score = backfill()
+    assert score["complete_days"] == 1
+    assert score["models"]["active"]["daily_mae_kwh"] == 2.4
