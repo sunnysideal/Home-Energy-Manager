@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import math
@@ -167,6 +168,39 @@ class HAClient:
         if not forecast:
             raise RuntimeError(f"{entity_id} returned no hourly forecast")
         return forecast
+
+    def get_hourly_statistics(self, entity_ids, start, end):
+        """Read Recorder's completed hourly energy changes and measurement means."""
+        import aiohttp
+
+        async def read():
+            async with asyncio.timeout(20), aiohttp.ClientSession() as session:
+                async with session.ws_connect("ws://supervisor/core/websocket") as ws:
+                    greeting = await ws.receive_json()
+                    if greeting.get("type") == "auth_required":
+                        await ws.send_json({"type": "auth", "access_token": self.token})
+                        greeting = await ws.receive_json()
+                    if greeting.get("type") != "auth_ok":
+                        raise RuntimeError("Recorder WebSocket authentication failed")
+                    await ws.send_json({
+                        "id": 1,
+                        "type": "recorder/statistics_during_period",
+                        "statistic_ids": list(dict.fromkeys(entity_ids)),
+                        "start_time": start.isoformat(),
+                        "end_time": end.isoformat(),
+                        "period": "hour",
+                        "types": ["mean", "change"],
+                        "units": {"energy": "kWh", "temperature": "°C", "speed": "km/h", "power": "W"},
+                    })
+                    reply = await ws.receive_json()
+                    if reply.get("id") != 1 or not reply.get("success") or not isinstance(reply.get("result"), dict):
+                        raise RuntimeError(f"Recorder statistics request failed: {reply.get('error', 'invalid reply')}")
+                    return reply["result"]
+
+        try:
+            return asyncio.run(read())
+        except (aiohttp.ClientError, OSError, ValueError, TypeError) as exc:
+            raise RuntimeError(f"Recorder statistics request failed: {exc or type(exc).__name__}") from exc
 
     def set_sensor(self, entity_id: str, state: float | int | str, attributes: dict[str, Any]) -> None:
         if self.mqtt.publish_sensor(entity_id, state, attributes):

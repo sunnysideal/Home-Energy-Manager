@@ -432,28 +432,19 @@ def matched_model_summary(db: sqlite3.Connection, *, now: datetime) -> dict[str,
          "day": _parse_dt(start).astimezone(now.tzinfo).date()}
         for issue, start, end, lead, actual, active, old, rolling, model, recovery in raw
     ]
+    variants = ("active", "production_degree_day", "rolling_seven_day")
     buckets = (("active_slot", -0.5, 0.0, -0.25), *HORIZON_BUCKETS)
     result = {}
     for name, lower, upper, checkpoint in buckets:
         selected, count = _one_per_target_for_horizon(rows, lower=lower, upper=upper, checkpoint=checkpoint)
-        days, recovery_windows = {}, {}
+        recovery_windows = {}
         for row in selected:
-            days.setdefault(row["day"], []).append(row)
             if row["recovery"] is not None:
                 recovery_windows.setdefault(row["recovery"], []).append(row)
-        complete_days = []
-        for day, group in days.items():
-            start = datetime.combine(day, datetime.min.time(), tzinfo=now.tzinfo)
-            end = datetime.combine(day + timedelta(days=1), datetime.min.time(), tzinfo=now.tzinfo)
-            duration = end.timestamp() - start.timestamp()
-            covered = sum(_parse_dt(r["end"]).timestamp() - _parse_dt(r["target"]).timestamp() for r in group)
-            if covered == duration:
-                complete_days.append(group)
         complete_recoveries = [group for group in recovery_windows.values() if len(group) == 6]
         scores = {}
-        for i, variant in enumerate(("active", "production_degree_day", "rolling_seven_day")):
+        for i, variant in enumerate(variants):
             errors = [r["forecasts"][i] - r["actual"] for r in selected]
-            daily_errors = [abs(sum(r["forecasts"][i] - r["actual"] for r in group)) for group in complete_days]
             recovery_errors = [
                 abs(sum(r["forecasts"][i] - r["actual"] for r in group)) for group in complete_recoveries
             ]
@@ -461,17 +452,49 @@ def matched_model_summary(db: sqlite3.Connection, *, now: datetime) -> dict[str,
                 "forecast_kwh": round(sum(r["forecasts"][i] for r in selected), 4),
                 "total_bias_kwh": round(sum(errors), 4) if errors else None,
                 "half_hour_mae_kwh": round(sum(map(abs, errors)) / len(errors), 4) if errors else None,
-                "daily_mae_kwh": round(sum(daily_errors) / len(daily_errors), 4) if daily_errors else None,
                 "recovery_mae_kwh": round(sum(recovery_errors) / len(recovery_errors), 4) if recovery_errors else None,
             }
         result[name] = {
             "raw_observations": count, "matched_slots": len(selected),
             "heat_cop_slots": sum(r["model"] == "heat_demand_divided_by_cop" for r in selected),
-            "complete_days": len(complete_days), "recovery_windows": len(complete_recoveries),
+            "recovery_windows": len(complete_recoveries),
             "actual_kwh": round(sum(r["actual"] for r in selected), 4), "models": scores,
         }
+    issued_days = {}
+    for row in rows:
+        if row["horizon"] >= 0:
+            issued_days.setdefault((row["day"], row["issued"]), []).append(row)
+    daily_buckets = (("day_start_0_6h", 0, 6, 3), ("day_start_6_24h", 6, 24, 15))
+    daily_groups = {name: {} for name, *_ in daily_buckets}
+    for (day, issue), group in issued_days.items():
+        start = datetime.combine(day, datetime.min.time(), tzinfo=now.tzinfo).timestamp()
+        end = datetime.combine(day + timedelta(days=1), datetime.min.time(), tzinfo=now.tzinfo).timestamp()
+        lead = (start - _parse_dt(issue).timestamp()) / 3600
+        bucket = next(((name, checkpoint) for name, lower, upper, checkpoint in daily_buckets
+                       if lower <= lead < upper), None)
+        if bucket is None:
+            continue
+        spans = sorted((_parse_dt(r["target"]).timestamp(), _parse_dt(r["end"]).timestamp()) for r in group)
+        if spans[0][0] != start or spans[-1][1] != end or any(a[1] != b[0] for a, b in zip(spans, spans[1:])):
+            continue
+        name, checkpoint = bucket
+        rank = (abs(lead - checkpoint), lead, issue)
+        existing = daily_groups[name].get(day)
+        if existing is None or rank < existing[0]:
+            daily_groups[name][day] = (rank, group)
+    daily = {}
+    for name, chosen in daily_groups.items():
+        groups = [group for _, group in chosen.values()]
+        model_scores = {}
+        for i, variant in enumerate(variants):
+            errors = [sum(r["forecasts"][i] - r["actual"] for r in group) for group in groups]
+            model_scores[variant] = {
+                "total_bias_kwh": round(sum(errors), 4) if errors else None,
+                "daily_mae_kwh": round(sum(map(abs, errors)) / len(errors), 4) if errors else None,
+            }
+        daily[name] = {"complete_days": len(groups), "models": model_scores}
     return {"matched_slots": len({r["target"] for r in rows}), "error_definition": "forecast_minus_actual",
-            "horizons": result}
+            "horizons": result, "daily": daily}
 
 
 def accuracy_summary(

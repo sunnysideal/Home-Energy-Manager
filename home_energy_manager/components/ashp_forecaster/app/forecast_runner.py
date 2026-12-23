@@ -169,6 +169,7 @@ class HorizonHAClient(legacy.HAClient):
                 record_model_diagnostics(validation_db, issued, {
                     key: attributes[key] for key in (
                         "model", "ch_fallback_reason", "ch_daily_models", "ch_heat_cop_training_days",
+                        "ch_training_source", "ch_training_rejected_days",
                     ) if key in attributes
                 })
                 variants = [(DEGREE_DAY_TABLE, degree_day)]

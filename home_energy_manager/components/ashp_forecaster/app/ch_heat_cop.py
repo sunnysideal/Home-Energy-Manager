@@ -19,6 +19,9 @@ MIN_COP, MAX_COP = 1.0, 7.0
 MODEL = "heat_demand_divided_by_cop"
 FALLBACK = "heating_degree_days"
 LOG = logging.getLogger("ashp_forecast")
+HOUR = timedelta(hours=1)
+FEATURES = ("temperature", "wind", "pv")
+METERS = ("heat", "electricity")
 
 
 def number(value):
@@ -42,8 +45,6 @@ def midnight(day, tz):
 
 def unit_scale(unit, quantity):
     return {
-        "heat": {"Wh": 0.001, "kWh": 1.0},
-        "electricity": {"kWh": 1.0, "Wh": 0.001},
         "temperature": {"°C": 1.0},
         "wind": {"km/h": 1.0, "m/s": 3.6, "mph": 1.609344, "kn": 1.852, "ft/s": 1.09728},
         "pv": {"W": 1.0, "kW": 1000.0},
@@ -80,19 +81,6 @@ class History:
             cursor = limit
             i += 1
         return total / (end - start).total_seconds()
-
-    def delta(self, start, end):
-        first = bisect_right(self.times, start) - 1
-        stop = bisect_right(self.times, end)
-        if first < 0:
-            return None
-        values = self.values[first:stop]
-        if any(v is None or v < 0 for v in values):
-            return None
-        if any(b < a - 1e-6 for a, b in zip(values, values[1:])):
-            return None
-        return max(0.0, values[-1] - values[0])
-
 
 def history_units(client, entities):
     units = {}
@@ -150,40 +138,54 @@ def summarize(day, observations, step):
     return Day(day, dd, fmean(temperature), fmean(wind), fmean(pv))
 
 
-def training_days(histories, first, today, tz):
-    if len(histories) != 5:
-        return []
-    result = []
-    step = timedelta(minutes=30)
-    for offset in range((today - first).days):
-        day = first + timedelta(days=offset)
-        start, end = midnight(day, tz), midnight(day + timedelta(days=1), tz)
-        heat = histories["heat"].delta(start, end)
-        electricity = histories["electricity"].delta(start, end)
-        if heat is None or electricity is None:
-            continue
-        if electricity >= 1 and not MIN_COP <= heat / electricity <= MAX_COP:
-            continue
-        if electricity < 1 and heat >= MAX_COP:
-            continue
-        summary = summarize(day, [
-            tuple(histories[name].average(at, at + step) for name in ("temperature", "wind", "pv"))
-            for at in period_starts(start, end, step)
-        ], step)
-        if summary is not None:
-            result.append(Day(day, summary.degree_days, summary.temperature, summary.wind, summary.pv, heat, electricity))
-    return result
+def hour_start(at):
+    return at.replace(minute=0, second=0, microsecond=0)
 
 
-def rolling_day(histories, start, end):
-    if not {"electricity", "temperature"} <= histories.keys():
-        return None
-    step = timedelta(minutes=30)
-    electricity = histories["electricity"].delta(start, end)
-    temps = [histories["temperature"].average(at, at + step) for at in period_starts(start, end, step)]
-    if electricity is None or None in temps:
-        return None
-    return electricity, sum(max(HDD_BASE - t, 0.0) for t in temps) / 48
+def hourly_values(raw, entities, cutoff):
+    """Index Recorder hour buckets. The API returns kWh, °C, km/h and W."""
+    series = {quantity: {} for quantity in entities}
+    for quantity, entity in entities.items():
+        field = "change" if quantity in METERS else "mean"
+        for row in raw.get(entity, []):
+            begin, end = number(row.get("start")), number(row.get("end"))
+            value = number(row.get(field))
+            if begin is None or end is None or value is None or end - begin != 3600000:
+                continue
+            if (quantity in METERS or quantity in ("wind", "pv")) and value < 0:
+                continue
+            if end <= cutoff.timestamp() * 1000:
+                series[quantity][datetime.fromtimestamp(begin / 1000, UTC)] = value
+    return series
+
+
+def statistics_day(series, day, tz):
+    start, end = midnight(day, tz), midnight(day + timedelta(days=1), tz)
+    hours = list(period_starts(hour_start(start), end, HOUR))
+    # For local midnight at a fractional UTC offset, weight the overlapping
+    # portion of the boundary hour rather than borrowing a full hour from either day.
+    weights = [(min(at + HOUR, end) - max(at, start)) / HOUR for at in hours]
+    totals = {}
+    missing = {}
+    for quantity in (*FEATURES, *METERS):
+        values = series[quantity]
+        gaps = sum(at not in values for at in hours)
+        if gaps:
+            missing[quantity] = gaps
+        else:
+            totals[quantity] = sum(values[at] * weight for at, weight in zip(hours, weights))
+    degree_days = None
+    if "temperature" not in missing:
+        degree_days = sum(max(HDD_BASE - series["temperature"][at], 0.0) * weight
+                          for at, weight in zip(hours, weights)) / 24
+    rolling = (totals["electricity"], degree_days) if degree_days is not None and "electricity" in totals else None
+    if missing:
+        return None, rolling, {"reason": "incomplete_hourly_statistics", "missing_hours": missing}
+    heat, electricity = totals["heat"], totals["electricity"]
+    if (electricity >= 1 and not MIN_COP <= heat / electricity <= MAX_COP) or (electricity < 1 and heat >= MAX_COP):
+        return None, rolling, {"reason": "implausible_measured_cop"}
+    duration = sum(weights)
+    return Day(day, degree_days, *(totals[name] / duration for name in FEATURES), heat, electricity), rolling, None
 
 
 def regression(x, y):
@@ -226,14 +228,14 @@ def points_at(points, at):
     times = sorted(points)
     index = bisect_right(times, at) - 1
     if index < 0:
-        return None
+        return points[times[0]] if times and times[0] - at <= HOUR else None
     before = times[index]
     if before == at:
         return points[before]
     if index + 1 == len(times):
-        return None
+        return points[before] if at - before <= HOUR else None
     after = times[index + 1]
-    if after - before > timedelta(hours=1):
+    if after - before > 2 * HOUR:
         return None
     fraction = (at - before) / (after - before)
     return points[before] + fraction * (points[after] - points[before])
@@ -298,10 +300,15 @@ def mean_solcast(slots, start, end):
     total = 0.0
     while cursor < end:
         slot = cursor.replace(minute=(cursor.minute // 30) * 30, second=0, microsecond=0)
-        if slot not in slots:
-            return None
-        limit = min(end, slot + timedelta(minutes=30))
-        total += slots[slot] * (limit - cursor).total_seconds()
+        step = timedelta(minutes=30)
+        value = slots.get(slot)
+        if value is None:
+            before, after = slots.get(slot - step), slots.get(slot + step)
+            if before is None or after is None:
+                return None
+            value = (before + after) / 2
+        limit = min(end, slot + step)
+        total += value * (limit - cursor).total_seconds()
         cursor = limit
     return total / (end - start).total_seconds()
 
@@ -325,7 +332,6 @@ class HeatCopForecaster:
         self.training_key = None
         self.completed_days = {}
         self.rolling_days = {}
-        self.failed_days = {}
 
     def refresh_training(self, client, entities, today, tz, now):
         key = (tz.key, tuple(entities.items()))
@@ -333,50 +339,44 @@ class HeatCopForecaster:
             self.training_key = key
             self.completed_days.clear()
             self.rolling_days.clear()
-            self.failed_days.clear()
         requested = [today - timedelta(days=age) for age in range(TRAINING_DAYS, 0, -1)]
         requested_days = set(requested)
-        for cache in (self.completed_days, self.rolling_days, self.failed_days):
+        for cache in (self.completed_days, self.rolling_days):
             for day in cache.keys() - requested_days:
                 del cache[day]
         pending = [day for day in requested if day not in self.completed_days]
-        pending.sort(key=lambda day: self.failed_days.get(day, datetime.min.replace(tzinfo=UTC)))
         reason = None
+        rejected = {}
         if pending:
-            units = history_units(client, entities)
-            if len(units) != len(entities):
-                reason = "missing_training_inputs_or_units"
-            if not {"electricity", "temperature"} <= units.keys():
-                pending = []
-            for day in pending:
-                following = day + timedelta(days=1)
-                start, end = midnight(day, tz), midnight(following, tz)
-                # Recorder may still be committing the boundary samples just after midnight.
-                if end + timedelta(minutes=2) > now:
-                    continue
-                if reason == "missing_training_inputs_or_units" and day in self.rolling_days:
-                    continue
-                try:
-                    hist = read_history(client, entities, start - timedelta(minutes=5), end, units=units)
-                except RuntimeError as exc:
-                    self.failed_days[day] = now
-                    LOG.warning("ASHP CH Recorder history request failed for %s: %s", day, exc)
-                    reason = "training_history_unavailable"
-                    # Publish with existing data instead of waiting through another API timeout.
-                    break
-                self.failed_days.pop(day, None)
-                self.rolling_days[day] = rolling_day(hist, start, end)
-                if len(units) == len(entities):
-                    fitted_days = training_days(hist, day, following, tz)
-                    self.completed_days[day] = fitted_days[0] if fitted_days else None
+            start = hour_start(midnight(pending[0], tz)) - HOUR
+            last_midnight = midnight(pending[-1] + timedelta(days=1), tz)
+            end = min(hour_start(now), hour_start(last_midnight + HOUR - timedelta(microseconds=1)))
+            try:
+                raw = client.get_hourly_statistics(entities.values(), start, end)
+            except RuntimeError as exc:
+                LOG.warning("ASHP CH hourly Recorder statistics request failed: %s", exc)
+                reason = "training_statistics_unavailable"
+                rejected = {day.isoformat(): {"reason": reason} for day in pending}
+            else:
+                series = hourly_values(raw, entities, now)
+                for day in pending:
+                    sample, rolling_sample, rejection = statistics_day(series, day, tz)
+                    if rolling_sample is not None:
+                        self.rolling_days[day] = rolling_sample
+                    if sample is not None:
+                        self.completed_days[day] = sample
+                    else:
+                        rejected[day.isoformat()] = rejection
         recent = [self.rolling_days.get(day) for day in requested[-7:]]
         rolling = None
         if all(d is not None for d in recent):
             degree_days = sum(d[1] for d in recent)
             if degree_days > 0:
                 rolling = sum(d[0] for d in recent) / degree_days
-        training = [self.completed_days[day] for day in requested if self.completed_days.get(day) is not None]
-        return training, rolling, reason
+        training = [self.completed_days[day] for day in requested if day in self.completed_days]
+        return training, rolling, {"ch_training_source": "recorder_hourly_statistics",
+                                   "ch_heat_cop_training_days": len(training),
+                                   "ch_training_rejected_days": rejected}, reason
 
     def apply(self, client, cfg, forecast, tz, issued):
         now = issued.astimezone(UTC)
@@ -388,11 +388,11 @@ class HeatCopForecaster:
             "wind": cfg.ch_wind_speed_entity,
             "pv": cfg.ch_pv_power_entity,
         }
-        training, rolling, training_reason = self.refresh_training(client, entities, today, tz, now)
+        training, rolling, training_diagnostics, training_reason = self.refresh_training(client, entities, today, tz, now)
         model, reason = fit(training)
         if model is None:
             return forecast, {"model": FALLBACK, "ch_fallback_reason": training_reason or reason,
-                              "ch_heat_cop_training_days": len(training)}, rolling
+                              **training_diagnostics}, rolling
         try:
             attrs = client.get_state(cfg.weather_entity).get("attributes", {})
             wind_scale = unit_scale(attrs.get("wind_speed_unit"), "wind")
@@ -403,7 +403,7 @@ class HeatCopForecaster:
             pv = solcast_slots(client, cfg, now, tz)
         except RuntimeError:
             return forecast, {"model": FALLBACK, "ch_fallback_reason": "forecast_inputs_unavailable",
-                              "ch_heat_cop_training_days": len(training)}, rolling
+                              **training_diagnostics}, rolling
         try:
             past = read_history(client, {k: entities[k] for k in ("temperature", "wind", "pv")},
                                 midnight(today, tz) - timedelta(hours=1), now)
@@ -493,7 +493,7 @@ class HeatCopForecaster:
         return output, {
             "model": next(iter(models)) if len(models) == 1 else "mixed" if models else FALLBACK,
             "ch_fallback_reason": ",".join(sorted({v["fallback_reason"] for v in daily.values() if "fallback_reason" in v})) or None,
-            "ch_heat_cop_training_days": len(training),
+            **training_diagnostics,
             "ch_daily_models": daily,
             "ch_recovery_enabled": False,
         }, rolling
