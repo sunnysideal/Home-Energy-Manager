@@ -46,6 +46,11 @@ VERSION = _legacy.VERSION
 class Controller(_legacy.Controller, OvernightChargeFeedback):
     """Controller composed from the staged behaviour-preserving extractions."""
     LOG = _legacy.LOG
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.install_overnight_charge_allowance_button()
+
     def discover_from_forecast(self, state): return _discover_from_forecast(self, state)
     async def update_effective_export_accounting(self): return await _update_effective_export_accounting(self)
     def effective_export_accounting(self): return _effective_export_accounting(self)

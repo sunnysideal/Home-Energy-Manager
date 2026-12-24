@@ -1,5 +1,10 @@
 # Release notes
 
+## 0.1.151
+
+- Added the **Add Overnight Charge Minute** Home Assistant button for manually increasing the saved allowance, up to 30 minutes.
+- Fixed overnight charge feedback losing track of the active cheap window when the tariff forecast rolls forward before cutoff.
+
 ## 0.1.146
 
 - Overnight charge feedback now adjusts from whether 100% SOC was observed during the regular cheap window. It no longer depends on a fresh cutoff SOC read or a narrow post-cutoff processing window.
