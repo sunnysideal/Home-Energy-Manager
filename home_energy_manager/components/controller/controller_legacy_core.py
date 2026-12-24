@@ -1781,6 +1781,7 @@ class Controller:
     async def process(self,s):
         async with self.lock:
             loop=asyncio.get_running_loop(); process_started=loop.time()
+            self.update_overnight_charge_feedback(self.now(), None)
             self.errors=[e for e in self.errors if e['type']=='database']; valid,why,soc=self.valid_forecast(s); seq=self.forecast_sequence(s); live=self.offpeak_from_forecast(s) if valid else None
             LOG.info('Forecast source: sequence=%d trigger=%s generated_at=%s waiting_refresh=%s',
                      seq,self.forecast_trigger(s) or 'unknown',s.get('attributes',{}).get('forecast_generated_at'),
@@ -1823,7 +1824,7 @@ class Controller:
             LOG.info('Process timing: sequence=%d phase=calc_changes elapsed=%.3fs changes=%d',seq,loop.time()-phase,len(self.changes))
             self.health='ok' if ok and not self.errors else 'degraded'
             if ok:
-                self.record_overnight_charge_feedback_plan(p)
+                self.record_overnight_charge_feedback_plan(p, w)
                 self.last_success=self.now(); self.confirmed={'charge_start':p['charge']['start'],'charge_end':p['charge']['end'],'charge_rate_w':p['charge']['rate_w'],'charge_target_soc':p['charge']['target_soc'],'discharge_start':p['discharge']['start'],'discharge_end':p['discharge']['end'],'discharge_rate_w':p['discharge']['rate_w'],'discharge_target_soc':p['discharge'].get('target_soc')}; self.db.set('confirmed_plan',self.confirmed); self.db.set('status_plan',p)
             if self.confirmed_writes_this_apply>0:
                 phase=loop.time(); await self.request_forecast_refresh(seq)
@@ -1906,15 +1907,16 @@ class Controller:
             except Exception as e:LOG.debug('sample: %s',e)
             await asyncio.sleep(int(self.c.get('sample_interval_seconds',30)))
     async def sample(self):
+        self.apply_overnight_charge_allowance_presses()
         if not self.confirmed or not self.discovery_ready:return
         n=self.now()
         await self.update_effective_export_accounting()
         ss=await self.ha.state(self.c['battery_soc_entity'])
-        es=await self.ha.state(self.c['grid_export_energy_total_entity'])
         soc=as_float(ss.get('state')) if ss else None
+        self.update_overnight_charge_feedback(self.now(),soc)
+        es=await self.ha.state(self.c['grid_export_energy_total_entity'])
         export_total=as_float(es.get('state')) if es else None
         if soc is None:return
-        self.update_overnight_charge_feedback(n,soc,ss.get('last_updated') if ss else None)
 
         if self.db.ok and self.c.get('calibration_enabled',True):
             now_iso=iso(n)

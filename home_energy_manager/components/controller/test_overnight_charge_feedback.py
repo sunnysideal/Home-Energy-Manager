@@ -1,5 +1,6 @@
 from datetime import datetime, timedelta, timezone
 
+import controller_overnight_feedback
 from overnight_charge_feedback import (
     EARLY_FULL_THRESHOLD_MINUTES,
     MAX_MINUTES,
@@ -32,6 +33,7 @@ class FeedbackController(OvernightChargeFeedback):
 
     def __init__(self, values, prior=None, now=None):
         self.db = MemoryDB(values)
+        self.tz = timezone.utc
         self.c = {"sample_interval_seconds": 30}
         self.last_sample = prior
         self._now = now
@@ -41,6 +43,9 @@ class FeedbackController(OvernightChargeFeedback):
 
     def calibration_state(self):
         return "normal"
+
+    def current_active_offpeak(self):
+        return None
 
 
 def test_feedback_steps_up_and_down_by_one_minute():
@@ -127,6 +132,55 @@ def test_next_window_plan_does_not_lose_unprocessed_miss():
     })
     assert controller.db.get("overnight_charge_duration_allowance_minutes") == 5
     assert controller.db.get("overnight_charge_feedback_pending")["end"] == next_end.isoformat()
+
+
+def test_minimise_export_tracks_active_window_when_tariff_already_points_to_next_night():
+    end = datetime(2026, 12, 24, 6, tzinfo=timezone.utc)
+    next_window = {
+        "start": end + timedelta(hours=17),
+        "end": end + timedelta(days=1),
+        "rate_p": 6.66,
+    }
+    plan = {
+        "operation": {"mode": "minimise_export"},
+        "charge": {"target_soc": 100},
+        "offpeak": {key: next_window[key].isoformat() for key in ("start", "end")},
+    }
+    controller = FeedbackController({}, now=end - timedelta(minutes=5))
+    controller.record_overnight_charge_feedback_plan(plan, next_window)
+    controller.record_overnight_charge_feedback_plan(plan)
+    assert controller.db.get("overnight_charge_feedback_pending")["end"] == end.isoformat()
+
+    controller._now = end
+    controller.record_overnight_charge_feedback_plan(plan, next_window)
+    assert controller.db.get("overnight_charge_duration_allowance_minutes") == 1
+    assert controller.db.get("overnight_charge_feedback_pending")["end"] == next_window["end"].isoformat()
+    controller.record_overnight_charge_feedback_plan(plan, next_window)
+    assert controller.db.get("overnight_charge_duration_allowance_minutes") == 1
+
+
+def test_button_presses_add_individual_minutes_to_persisted_allowance(monkeypatch):
+    commands = {}
+
+    def register(_mqtt, entity_id, _name, _icon, on_press):
+        commands[entity_id] = on_press
+
+    monkeypatch.setattr(controller_overnight_feedback, "publish_command_button", register)
+    controller = FeedbackController({"overnight_charge_duration_allowance_minutes": 27})
+    controller.mqtt = object()
+    controller.overnight_charge_duration_allowance = (
+        lambda _target: controller.db.get("overnight_charge_duration_allowance_minutes")
+    )
+    controller.install_overnight_charge_allowance_button()
+    press = commands["button.home_energy_manager_add_overnight_charge_minute"]
+    press()
+    press()
+    controller.apply_overnight_charge_allowance_presses()
+    assert controller.db.get("overnight_charge_duration_allowance_minutes") == 29
+    press()
+    press()
+    controller.apply_overnight_charge_allowance_presses()
+    assert controller.db.get("overnight_charge_duration_allowance_minutes") == 30
 
 
 def test_feedback_result_and_processed_marker_persist_together(tmp_path):
