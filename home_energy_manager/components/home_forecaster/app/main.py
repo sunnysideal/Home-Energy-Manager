@@ -77,16 +77,13 @@ class HAClient:
         self._edf_event_entity = ""
         self._edf_discovery_at = 0.0
 
-    def request(self, method: str, path: str, payload: Any | None = None, timeout: int = 60,
-                *, text: bool = False) -> Any:
+    def request(self, method: str, path: str, payload: Any | None = None, timeout: int = 60) -> Any:
         data = None if payload is None else json.dumps(payload).encode()
         req = Request(f"{HA_API}{path}", data=data, method=method, headers=self.headers)
         try:
             with urlopen(req, timeout=timeout) as response:
-                raw = response.read().decode()
-                if text:
-                    return raw
-                return json.loads(raw) if raw else None
+                raw = response.read()
+                return json.loads(raw.decode()) if raw else None
         except (HTTPError, URLError, TimeoutError) as exc:
             raise HAError(f"{method} {path} failed: {exc}") from exc
 
@@ -105,18 +102,17 @@ class HAClient:
         """Resolve a unique EDF account without embedding a local account ID."""
         now = time.monotonic()
         if now >= self._edf_discovery_at:
-            self._edf_discovery_at = now + 60
-            template = (
-                "{% set matches = states.event | map(attribute='entity_id') | "
-                "select('match', '^event[.]edf_energy_.+_free_electricity_session_events$') | list %}"
-                "{{ matches[0] if matches | count == 1 else '' }}"
-            )
             try:
-                self._edf_event_entity = self.request(
-                    "POST", "/template", {"template": template}, timeout=5, text=True
-                ).strip()
+                states = self.request("GET", "/states", timeout=5)
             except HAError:
-                self._edf_event_entity = ""
+                states = []
+            candidates = [
+                state["entity_id"] for state in states
+                if state["entity_id"].startswith("event.edf_energy_")
+                and state["entity_id"].endswith("_free_electricity_session_events")
+            ]
+            self._edf_event_entity = candidates[0] if len(candidates) == 1 else ""
+            self._edf_discovery_at = now + (300 if self._edf_event_entity else 60)
         return self._edf_event_entity
 
     def publish(self, entity_id: str, state: Any, attributes: dict[str, Any]) -> None:

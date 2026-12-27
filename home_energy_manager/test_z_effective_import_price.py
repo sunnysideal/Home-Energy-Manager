@@ -89,6 +89,29 @@ def test_missing_supplier_window_is_unavailable(monkeypatch, tmp_path):
     assert attrs["source"] == "unavailable"
 
 
+def test_edf_auto_discovery_requires_one_account(monkeypatch):
+    monkeypatch.setenv("SUPERVISOR_TOKEN", "test")
+    monkeypatch.setattr(forecaster, "MQTTPublisher", lambda *_: None)
+    client = forecaster.HAClient()
+    event = "event.edf_energy_test_free_electricity_session_events"
+    rows = [{"entity_id": "sensor.edf_energy_test_next_free_electricity_session_start"},
+            {"entity_id": event}]
+    calls = []
+
+    def request(method, path, **kwargs):
+        calls.append((method, path))
+        return rows
+
+    monkeypatch.setattr(client, "request", request)
+    assert client.discover_edf_event_entity() == event
+    assert client.discover_edf_event_entity() == event
+    assert calls == [("GET", "/states")]
+    rows.append({"entity_id": "event.edf_energy_other_free_electricity_session_events"})
+    other_client = forecaster.HAClient()
+    monkeypatch.setattr(other_client, "request", request)
+    assert other_client.discover_edf_event_entity() == ""
+
+
 def test_edf_power_perks_cross_midnight_for_price_and_planning(monkeypatch, tmp_path):
     from config_migration import migrate_runtime_options
     from controller_free_electricity import free_windows
