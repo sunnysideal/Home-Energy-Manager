@@ -15,12 +15,18 @@ BASE = datetime(2026, 9, 19, 12, tzinfo=timezone.utc)
 
 
 class Client:
-    def __init__(self, rates):
+    def __init__(self, rates, event=None):
         self.rates = rates
+        self.event = event
+
+    def discover_edf_event_entity(self):
+        return "event.edf_energy_test_free_electricity_session_events"
 
     def state_optional(self, entity):
         if entity == "today":
             return {"attributes": {"rates": self.rates}}
+        if entity == self.discover_edf_event_entity():
+            return self.event
         return None
 
 
@@ -29,7 +35,8 @@ class Config:
         assert name == "tariff"
         return {"import_current_day_rates": "today",
                 "import_next_day_rates": "tomorrow",
-                "import_current_rate": "current"}
+                "import_current_rate": "current",
+                "edf_free_electricity_events": "auto"}
 
 
 def rate(start, end, value):
@@ -80,3 +87,81 @@ def test_missing_supplier_window_is_unavailable(monkeypatch, tmp_path):
         Client([rate(BASE, BASE + timedelta(minutes=10), .07)]), Config(), BASE + timedelta(minutes=20))
     assert value == "unavailable"
     assert attrs["source"] == "unavailable"
+
+
+def test_edf_auto_discovery_requires_one_account(monkeypatch):
+    monkeypatch.setenv("SUPERVISOR_TOKEN", "test")
+    monkeypatch.setattr(forecaster, "MQTTPublisher", lambda *_: None)
+    client = forecaster.HAClient()
+    event = "event.edf_energy_test_free_electricity_session_events"
+    rows = [{"entity_id": "sensor.edf_energy_test_next_free_electricity_session_start"},
+            {"entity_id": event}]
+    calls = []
+
+    def request(method, path, **kwargs):
+        calls.append((method, path))
+        return rows
+
+    monkeypatch.setattr(client, "request", request)
+    assert client.discover_edf_event_entity() == event
+    assert client.discover_edf_event_entity() == event
+    assert calls == [("GET", "/states")]
+    rows.append({"entity_id": "event.edf_energy_other_free_electricity_session_events"})
+    other_client = forecaster.HAClient()
+    monkeypatch.setattr(other_client, "request", request)
+    assert other_client.discover_edf_event_entity() == ""
+
+
+def test_edf_power_perks_cross_midnight_for_price_and_planning(monkeypatch, tmp_path):
+    from config_migration import migrate_runtime_options
+    from controller_free_electricity import free_windows
+    from controller_immersion_heater import tariff_deadlines
+
+    monkeypatch.setenv("MANUAL_TARIFF_WINDOWS_PATH", str(tmp_path / "none"))
+    runtime, *_ = migrate_runtime_options({})
+    assert runtime["home_forecaster"]["tariff"]["edf_free_electricity_events"] == "auto"
+
+    start = BASE.replace(hour=22)
+    offpeak = start + timedelta(hours=1)
+    midnight = start + timedelta(hours=2)
+    end = midnight + timedelta(hours=6)
+    event = {"state": BASE.isoformat(), "attributes": {"free_electricity_windows": [
+        {"source": "power_perks", "start": a.isoformat(), "end": b.isoformat()}
+        for a, b in [(midnight, end), (start, offpeak), (offpeak, midnight)]
+    ] + [{"source": "flextras_hours", "start": end.isoformat(), "end": (end + timedelta(hours=1)).isoformat()},
+         {"source": "power_perks", "start": "2026-09-20T06:00:00", "end": "2026-09-20T07:00:00"}]}}
+    client = Client([rate(BASE, offpeak, .29634), rate(offpeak, end, .0666),
+                     rate(end, end + timedelta(hours=1), .29634)], event)
+    windows = forecaster.edf_power_perks_windows(client, Config().section("tariff"), BASE)
+    assert windows == [(start, end)]
+    assert forecaster.power_perks_rate(29.634, start, offpeak, windows) == 0
+    assert forecaster.power_perks_rate(6.66, midnight, end, windows) == 0
+    assert forecaster.power_perks_rate(29.634, end, end + timedelta(hours=1), windows) == 29.634
+    assert forecaster.power_perks_rate(20, start - timedelta(minutes=15), start + timedelta(minutes=15), windows) == 10
+
+    assert forecaster.effective_import_price(client, Config(), BASE)[1]["next_change"] == start.isoformat()
+    for at in (start, offpeak, midnight):
+        value, attrs = forecaster.effective_import_price(client, Config(), at)
+        assert value == 0
+        assert attrs["source"] == "edf_power_perks"
+        assert attrs["next_change"] == end.isoformat()
+    assert forecaster.effective_import_price(client, Config(), end)[0] == 29.634
+
+    supplier = forecaster.parse_rates(client.state_optional("today"))
+    overrides = forecaster.edf_zero_price_overrides(windows)
+    charge = forecaster.confirmed_zero_import_windows(supplier, overrides, start, end, [(offpeak, end)])
+    appliance = forecaster.confirmed_zero_import_windows(supplier, overrides, start, end)
+    forecast = {"state": "ok", "attributes": {
+        "forecast_generated_at": offpeak.isoformat(),
+        "confirmed_dated_zero_import_windows": charge,
+        "confirmed_zero_import_windows": charge,
+        "confirmed_appliance_zero_import_windows": appliance,
+    }}
+    for include_supplier in (False, True):
+        assert free_windows(forecast, include_supplier=include_supplier) == [{"start": start, "end": offpeak}]
+    recheck = offpeak + timedelta(minutes=15)
+    assert tariff_deadlines(forecast, offpeak, timedelta(minutes=15), timedelta(minutes=2)) == (recheck, recheck)
+
+    event["state"] = "unavailable"
+    assert forecaster.edf_power_perks_windows(client, Config().section("tariff"), BASE) == []
+    assert forecaster.effective_import_price(client, Config(), start)[0] == 29.634

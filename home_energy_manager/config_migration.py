@@ -262,6 +262,7 @@ def build_canonical(raw: dict[str, Any], diagnostics: MigrationDiagnostics) -> d
         ("tariff.export_current_rate", ("home_forecaster.tariff.export_current_rate",), ""),
         ("tariff.import_current_day_rates", ("home_forecaster.tariff.import_current_day_rates",), ""),
         ("tariff.import_next_day_rates", ("home_forecaster.tariff.import_next_day_rates",), ""),
+        ("tariff.edf_free_electricity_events", ("home_forecaster.tariff.edf_free_electricity_events",), "auto"),
         ("tariff.export_current_day_rates", ("home_forecaster.tariff.export_current_day_rates",), ""),
         ("tariff.export_next_day_rates", ("home_forecaster.tariff.export_next_day_rates",), ""),
 
@@ -400,7 +401,7 @@ def apply_canonical(runtime: dict[str, Any], canonical: dict[str, Any]) -> None:
     ht["export_energy_total_kwh"] = inv.get("export_energy_total_kwh", "")
     for key in (
         "import_current_rate", "export_current_rate", "import_current_day_rates", "import_next_day_rates",
-        "export_current_day_rates", "export_next_day_rates",
+        "export_current_day_rates", "export_next_day_rates", "edf_free_electricity_events",
     ):
         ht[key] = tariff.get(key, "")
 

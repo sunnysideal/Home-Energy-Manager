@@ -1,7 +1,7 @@
 """One-off free-electricity charging using the existing inverter charge slot 1.
 
-Free windows are the user's dated manual import-price overrides published by
-Home Forecaster. This module makes control decisions only; it does not write HA.
+Free windows are dated zero-price intervals published by Home Forecaster.
+This module makes control decisions only; it does not write HA.
 """
 import math
 from datetime import datetime, timedelta, timezone
@@ -26,9 +26,11 @@ def _overlaps(first, second):
 def free_windows(forecast, *, include_supplier=False):
     """Validate the chosen dated tariff source and merge contiguous free intervals."""
     attrs = forecast.get('attributes', {}) if isinstance(forecast, dict) else {}
-    source = ('confirmed_zero_import_windows' if include_supplier and
-              'confirmed_zero_import_windows' in attrs else 'manual_import_overrides')
-    return merge_zero_import_windows(attrs.get(source), default_rate=0)
+    if include_supplier and 'confirmed_zero_import_windows' in attrs:
+        raw = attrs['confirmed_zero_import_windows']
+    else:
+        raw = attrs.get('confirmed_dated_zero_import_windows', attrs.get('manual_import_overrides'))
+    return merge_zero_import_windows(raw, default_rate=0)
 
 
 def merge_zero_import_windows(raw, *, default_rate=None):

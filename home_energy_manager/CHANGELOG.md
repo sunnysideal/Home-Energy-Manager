@@ -1,5 +1,9 @@
 # Release notes
 
+## 0.1.153
+
+- Automatically detect EDF Power Perks periods and apply 0 p/kWh to import forecasts. Confirmed events also feed battery and immersion planning under the existing free-period rules, while the regular off-peak schedule still comes from the supplier tariff.
+
 ## 0.1.152
 
 - Added an optional immersion heater switch that runs during confirmed 0 p/kWh import periods in active controller modes. The controller verifies switch-off using Home Assistant state, retries failures, and raises a persistent notification while switch-off remains unconfirmed.
