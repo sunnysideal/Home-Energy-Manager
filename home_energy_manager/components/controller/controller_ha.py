@@ -70,9 +70,12 @@ class HA:
             data['time'] = str(v)
         else:
             raise ValueError('Unsupported writable entity domain ' + d)
-        async with self.s.post(f'{self.base}/services/{d}/{service}', json=data, timeout=20) as r:
+        await self.call_service(d, service, data)
+
+    async def call_service(self, domain, service, data):
+        async with self.s.post(f'{self.base}/services/{domain}/{service}', json=data, timeout=20) as r:
             if r.status != 200:
-                raise RuntimeError(f'{d}.{service} HTTP {r.status}')
+                raise RuntimeError(f'{domain}.{service} HTTP {r.status}')
 
     async def events(self, ready=None):
         while True:

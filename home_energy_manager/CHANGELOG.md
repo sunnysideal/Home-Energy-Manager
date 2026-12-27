@@ -1,5 +1,9 @@
 # Release notes
 
+## 0.1.152
+
+- Added an optional immersion heater switch that runs during confirmed 0 p/kWh import periods in active controller modes. The controller verifies switch-off using Home Assistant state, retries failures, and raises a persistent notification while switch-off remains unconfirmed.
+
 ## 0.1.151
 
 - Added the **Add Overnight Charge Minute** Home Assistant button for manually increasing the saved allowance, up to 30 minutes.

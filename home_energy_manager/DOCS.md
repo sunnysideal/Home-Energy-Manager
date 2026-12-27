@@ -456,7 +456,7 @@ When your supplier announces a free electricity period, open **Settings → Apps
 
 Periods are one-off, not recurring. They are stored by the app and remain available after restarting Home Assistant or the app. You do not need to create a template sensor, edit YAML, or restart the app when adding or removing a period. The displayed times use your Home Assistant timezone; ensure your device is set to the same timezone when entering a period.
 
-The forecaster uses 0 p/kWh for import within a saved period and the usual supplier import price outside it. It checks for saved-period changes approximately every five seconds and updates its forecast. The regular overnight off-peak period is still identified from the supplier tariff, not these manual periods. Adding a period triggers automatic battery charging in active controller modes as described below; it does not control hot water or calibration. Supplier billing and any later account credit are not changed by the app.
+The forecaster uses 0 p/kWh for import within a saved period and the usual supplier import price outside it. It checks for saved-period changes approximately every five seconds and updates its forecast. The regular overnight off-peak period is still identified from the supplier tariff, not these manual periods. Saved periods can trigger automatic battery charging and, if configured, immersion heating as described below. Supplier billing and any later account credit are not changed by the app.
 
 If **Open Web UI** is missing, confirm you are running an app version that includes the free-electricity editor. If the forecast does not reflect a newly saved period, check the app log and `sensor.home_energy_forecast_health`.
 
@@ -472,6 +472,14 @@ In **Minimise Export**, both saved free periods and confirmed 0 p/kWh slots in t
 The **battery SOC forecast** also projects each eligible future free period from when it is configured, rather than waiting for the 15-minute inverter arming point. The physical simulation uses the inverter maximum charge rate, the battery charging efficiency and the current user-owned inverter charge-target SOC. The main forecast includes this charging and its impact on subsequent SOC and grid import; if the same interval is already programmed in the inverter it is counted only once. `forecast_no_slots` remains the unchanged Eco/no-forced-slots baseline. The Controller's Axle preparation can use a separate free-charge-only SOC projection when a free period completes before the Axle event. Free charging is not projected in passive modes or when a conflicting higher-priority action prevents it.
 
 Free charging will not replace an independently owned charging session that is already running, overlap a regular overnight tariff window, or override required Axle, Power Down, calibration or confirmed EV charging controls. In Minimise Export, only the part of a zero-rate slot outside the regular overnight period is treated as separate free charging. Projected supplier tariffs, current-rate fallbacks and planned Intelligent EV dispatches do not qualify. In the other active modes, free charging uses dated manual periods and the normal overnight target still applies. `forecast_only` and `axle_only` remain unaffected.
+
+### Automatic immersion heating during free periods
+
+In the add-on's **Configuration → Energy strategy**, set **Immersion heater switch** (`immersion_heater_switch_entity`) to the Home Assistant entity that controls the heater, for example `switch.immersion_heater`. Leave it blank to disable this feature. It works in `minimise_export`, `maximise_export` and `export_generated`.
+
+The add-on takes control of that switch. It runs the heater only during confirmed 0 p/kWh import periods, whether published by the supplier or entered in the free-period editor, even during a regular off-peak window. It also checks the switch on startup and switches it off when the period ends, is removed, or tariff data is no longer reliable. Use a switch that reports the relay's actual state, and avoid other automations that also control it.
+
+After every switch-off command, the add-on reads the switch state back. If it cannot confirm `off`, it keeps trying and raises a persistent notification in Home Assistant. The notification is cleared once `off` is confirmed. If you see the notification, check the heater directly. The add-on cannot confirm that power draw stopped from switch state alone, or switch the heater off while Home Assistant is unreachable. Turn the heater off before removing or changing the configured switch.
 
 ### Current effective import price
 

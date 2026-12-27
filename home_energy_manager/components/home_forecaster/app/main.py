@@ -1793,11 +1793,13 @@ def make_forecast(client: HAClient, store: Store, cfg: Config, now: datetime) ->
     # Regular off-peak detection MUST use the unmodified supplier tariff.
     supplier_import_rates = import_rates
     override_windows = []
+    overrides_read = True
     override_path = Path(os.environ.get("MANUAL_TARIFF_WINDOWS_PATH", "/data/manual_tariff_windows.json"))
     try:
         if override_path.exists():
             override_windows = json.loads(override_path.read_text())
     except (OSError, ValueError) as exc:
+        overrides_read = False
         reasons.append(f"Manual import override read failed: {exc}")
     if override_windows:
         try:
@@ -1881,6 +1883,9 @@ def make_forecast(client: HAClient, store: Store, cfg: Config, now: datetime) ->
     zero_import_windows = confirmed_zero_import_windows(
         published_import_rates, override_windows, now, horizon_end, recurring_windows
     )
+    appliance_zero_import_windows = confirmed_zero_import_windows(
+        published_import_rates, override_windows, now, horizon_end
+    ) if overrides_read else []
     free_charge_windows = projected_free_charge_windows(
         zero_import_windows if minimise_export else override_windows,
         now, horizon_end, controller_status, recurring_windows if minimise_export else protected_regular,
@@ -2170,6 +2175,7 @@ def make_forecast(client: HAClient, store: Store, cfg: Config, now: datetime) ->
         "tomorrow": {**tomorrow_fc, **tomorrow_ext},
         "manual_import_overrides": override_windows,
         "confirmed_zero_import_windows": zero_import_windows,
+        "confirmed_appliance_zero_import_windows": appliance_zero_import_windows,
         "battery_efficiency": {"charge": charge_eff, "discharge": discharge_eff},
         "projected_free_charge_windows": [
             {"start": a.isoformat(), "end": b.isoformat()} for a, b in free_charge_windows
@@ -2369,6 +2375,9 @@ def restore_last_forecast(client: HAClient, now: datetime) -> tuple[str | None, 
         payload = json.loads(LAST_FORECAST_PATH.read_text())
         generated = parse_dt(payload["attributes"]["forecast_generated_at"])
         age_m = (now.astimezone(timezone.utc) - generated.astimezone(timezone.utc)).total_seconds() / 60
+        # Restored forecasts may predate edits to the tariff. Wait for a live
+        # calculation before granting permission to run an appliance.
+        payload["attributes"].pop("confirmed_appliance_zero_import_windows", None)
         client.publish(OUTPUT_ENTITY, payload["state"], payload["attributes"])
         return generated.isoformat(), age_m <= PERSISTED_FORECAST_STALE_MINUTES
     except Exception as exc:

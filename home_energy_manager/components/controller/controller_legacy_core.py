@@ -4,6 +4,7 @@
 # Optimisation logic must never override those rules without explicit user approval.
 #
 import asyncio
+import re
 import signal, aiohttp, json, logging, math, os, shutil, sqlite3
 from datetime import datetime, timedelta, time, timezone
 from pathlib import Path
@@ -11,6 +12,7 @@ from zoneinfo import ZoneInfo
 from common.mqtt import MQTTPublisher
 from controller_db import DB
 from controller_ha import HA
+from controller_immersion_heater import ImmersionHeater
 from controller_utils import as_float, parse_dt, clamp, iso, weighted_quantile, recency_weight
 from overnight_charge_feedback import MAX_MINUTES as OVERNIGHT_ALLOWANCE_MAX_MINUTES
 
@@ -2164,6 +2166,14 @@ async def main():
             pass
 
     forecast_entity=await resolve_forecast_entity(ha,cfg)
+    heater_pump = None
+    heater_entity = str(cfg.get('immersion_heater_switch_entity') or '').strip()
+    if heater_entity:
+        if re.fullmatch(r'switch\.[a-z0-9_]+', heater_entity):
+            heater = ImmersionHeater(ha, heater_entity, forecast_entity, cfg)
+            heater_pump = asyncio.create_task(heater.run(shutdown_event))
+        else:
+            LOG.error('Immersion heater entity must be a Home Assistant switch: %r', heater_entity)
     intelligent_entity=str(cfg.get('ev_smart_charging_active_entity','')).strip()
     intelligent_dispatch_entity=str(cfg.get('ev_smart_charging_dispatch_entity','')).strip()
     axle_entity=str(cfg.get('axle_entity','sensor.home_energy_manager_axle')).strip()
@@ -2368,6 +2378,9 @@ async def main():
                       c.forecast_sequence(s),c.forecast_trigger(s) or 'unknown',force)
             await c.queue(s,force=force)
     finally:
+        shutdown_event.set()
+        if heater_pump:
+            await heater_pump
         if free_pump:
             free_pump.cancel()
             try:await free_pump
