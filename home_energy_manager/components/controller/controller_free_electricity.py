@@ -28,7 +28,10 @@ def free_windows(forecast, *, include_supplier=False):
     attrs = forecast.get('attributes', {}) if isinstance(forecast, dict) else {}
     source = ('confirmed_zero_import_windows' if include_supplier and
               'confirmed_zero_import_windows' in attrs else 'manual_import_overrides')
-    raw = attrs.get(source)
+    return merge_zero_import_windows(attrs.get(source), default_rate=0)
+
+
+def merge_zero_import_windows(raw, *, default_rate=None):
     if not isinstance(raw, list):
         return []
     windows = []
@@ -37,7 +40,10 @@ def free_windows(forecast, *, include_supplier=False):
             return []
         try:
             start, end = parse_dt(item['start']), parse_dt(item['end'])
-            price = float(item.get('rate_p', 0))
+            rate = item.get('rate_p', default_rate)
+            if isinstance(rate, bool) and default_rate is None:
+                return []
+            price = float(rate)
         except (KeyError, TypeError, ValueError, OverflowError):
             return []
         if (start is None or end is None or start.utcoffset() is None

@@ -6,6 +6,9 @@ configuration:
       operation_mode:
         name: Operation mode
         description: Choose how the controller operates. Use forecast_only for a safe first installation because it forecasts without changing inverter settings.
+      immersion_heater_switch_entity:
+        name: Immersion heater switch
+        description: Optional switch entity to run only during confirmed 0 p/kWh import periods in an active battery-control mode. Leave blank to disable.
       safety_buffer_soc:
         name: Safety buffer SOC
         description: Minimum SOC percentage the controller aims to retain for normal operation to reduce the risk of peak-rate grid import.
