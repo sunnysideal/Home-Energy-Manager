@@ -204,6 +204,12 @@ async def run(data):
         source["attributes"]["manual_import_overrides"] = [
             {"start": instant(BASE), "end": instant(BASE + timedelta(hours=1)), "rate_p": 0}
         ]
+    if data.get("edf_free_period"):
+        windows = [{"start": instant(BASE), "end": instant(BASE + timedelta(hours=1)), "rate_p": 0}]
+        source["attributes"].update(
+            confirmed_dated_zero_import_windows=windows,
+            confirmed_zero_import_windows=windows,
+        )
     if data.get("supplier_free_period"):
         free_start = CHEAP_END + timedelta(hours=2)
         free_end = CHEAP_END + timedelta(hours=10)

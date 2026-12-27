@@ -500,6 +500,14 @@ def test_packaged_expired_free_electricity_restores_normal_slot(simulate):
     assert applied['charge_slot_1_end'] == '06:00:00'
 
 
+@pytest.mark.parametrize("mode", ["minimise_export", "maximise_export", "export_generated"])
+def test_packaged_edf_period_can_charge_in_each_active_mode(simulate, mode):
+    result = simulate("edf_free_period", mode=mode, edf_free_period=True)
+    assert result["plan"]["charge"]["kind"] == "free_electricity"
+    assert fields(result)["charge_slot_1_end"] == "15:00:00"
+    assert_no_unauthorised_target_write(result)
+
+
 def test_axle_preparation_uses_only_free_charging_soc_projection(simulate):
     baseline = simulate("axle_free_baseline", axle="future")
     with_free = simulate("axle_free_before", axle="future", free_before_axle=True)

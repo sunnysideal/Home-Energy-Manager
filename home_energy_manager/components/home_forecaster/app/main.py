@@ -10,7 +10,7 @@ import time
 from dataclasses import dataclass
 from datetime import date, datetime, time as dtime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Iterable, Sequence
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
@@ -74,14 +74,19 @@ class HAClient:
             token,
         )
         self.headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+        self._edf_event_entity = ""
+        self._edf_discovery_at = 0.0
 
-    def request(self, method: str, path: str, payload: Any | None = None, timeout: int = 60) -> Any:
+    def request(self, method: str, path: str, payload: Any | None = None, timeout: int = 60,
+                *, text: bool = False) -> Any:
         data = None if payload is None else json.dumps(payload).encode()
         req = Request(f"{HA_API}{path}", data=data, method=method, headers=self.headers)
         try:
             with urlopen(req, timeout=timeout) as response:
-                raw = response.read()
-                return json.loads(raw.decode()) if raw else None
+                raw = response.read().decode()
+                if text:
+                    return raw
+                return json.loads(raw) if raw else None
         except (HTTPError, URLError, TimeoutError) as exc:
             raise HAError(f"{method} {path} failed: {exc}") from exc
 
@@ -95,6 +100,24 @@ class HAClient:
             return self.state(entity_id)
         except HAError:
             return None
+
+    def discover_edf_event_entity(self) -> str:
+        """Resolve a unique EDF account without embedding a local account ID."""
+        now = time.monotonic()
+        if now >= self._edf_discovery_at:
+            self._edf_discovery_at = now + 60
+            template = (
+                "{% set matches = states.event | map(attribute='entity_id') | "
+                "select('match', '^event[.]edf_energy_.+_free_electricity_session_events$') | list %}"
+                "{{ matches[0] if matches | count == 1 else '' }}"
+            )
+            try:
+                self._edf_event_entity = self.request(
+                    "POST", "/template", {"template": template}, timeout=5, text=True
+                ).strip()
+            except HAError:
+                self._edf_event_entity = ""
+        return self._edf_event_entity
 
     def publish(self, entity_id: str, state: Any, attributes: dict[str, Any]) -> None:
         if self.mqtt.publish_sensor(entity_id, state, attributes):
@@ -743,6 +766,67 @@ def closest_rate_at(rates: list[dict[str, Any]], start: datetime, end: datetime)
     return float(nearest["rate_p"])
 
 
+def edf_power_perks_windows(
+    client: HAClient, tariff: dict[str, Any], now: datetime,
+) -> list[tuple[datetime, datetime]]:
+    """Read confirmed Power Perks periods from the EDF integration's event entity."""
+    entity = str(tariff.get("edf_free_electricity_events") or "").strip()
+    if entity == "auto":
+        entity = client.discover_edf_event_entity()
+    if not entity or entity == "off":
+        return []
+    state = client.state_optional(entity)
+    if not state or state.get("state") in ("unknown", "unavailable"):
+        return []
+    attrs = state.get("attributes")
+    rows = attrs.get("free_electricity_windows") if isinstance(attrs, dict) else None
+    if not isinstance(rows, list):
+        return []
+
+    today = now.replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc)
+    windows = []
+    for row in rows:
+        if not isinstance(row, dict) or row.get("source") != "power_perks":
+            continue
+        try:
+            start, end = parse_dt(row["start"]), parse_dt(row["end"])
+            if start.utcoffset() is None or end.utcoffset() is None:
+                continue
+            start, end = start.astimezone(timezone.utc), end.astimezone(timezone.utc)
+        except (KeyError, ValueError, OverflowError):
+            continue
+        if start < end and end > today:
+            windows.append((start, end))
+
+    merged: list[tuple[datetime, datetime]] = []
+    for start, end in sorted(windows):
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def edf_zero_price_overrides(windows: list[tuple[datetime, datetime]]) -> list[dict[str, Any]]:
+    return [{"start": start.isoformat(), "end": end.isoformat(), "rate_p": 0.0}
+            for start, end in windows]
+
+
+def power_perks_rate(rate: float | None, start: datetime, end: datetime,
+                     windows: Sequence[tuple[datetime, datetime]]) -> float | None:
+    if not windows:
+        return rate
+    start, end = start.astimezone(timezone.utc), end.astimezone(timezone.utc)
+    covered = sum(max(0.0, (min(end, b) - max(start, a)).total_seconds()) for a, b in windows)
+    if not covered:
+        return rate
+    duration = (end - start).total_seconds()
+    if covered >= duration:
+        return 0.0
+    # Energy is estimated uniformly within a forecast/meter interval.
+    return rate * (1 - covered / duration) if rate is not None else None
+
+
 def apply_manual_import_overrides(rates: list[dict[str, Any]], windows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Overlay explicit, offset-aware intervals without changing the supplier tariff."""
     result = [dict(rate) for rate in rates]
@@ -827,7 +911,7 @@ def projected_free_charge_windows(
 
     Control authority remains with Controller. An absent/invalid controller mode
     or conflicting higher-priority action must not imply a guaranteed charge.
-    The only price source is the already validated manual tariff override.
+    Use dated zero-price intervals already validated by the tariff calculation.
     """
     attrs = controller_state.get("attributes", {}) if isinstance(controller_state, dict) else {}
     if not isinstance(attrs, dict) or attrs.get("operation_mode") not in (
@@ -941,13 +1025,26 @@ def battery_with_dated_free_slot(
     return adjusted
 
 
-def effective_import_price(client: HAClient, cfg: Config, now: datetime) -> tuple[Any, dict[str, Any]]:
+def effective_import_price(
+    client: HAClient, cfg: Config, now: datetime, *, edf_windows=None,
+) -> tuple[Any, dict[str, Any]]:
     """Resolve the current price independently of battery simulation or forecast refresh."""
     attrs = {"friendly_name": "Home Energy Effective Import Price",
              "unit_of_measurement": "p/kWh", "icon": "mdi:currency-gbp",
              "window_start": None, "window_end": None, "next_change": None,
              "source": "unavailable", "manual_override_active": False}
     tariff = cfg.section("tariff")
+    if edf_windows is None:
+        edf_windows = edf_power_perks_windows(client, tariff, now)
+    current_time = now.astimezone(timezone.utc)
+    for start, end in edf_windows:
+        if start <= current_time < end:
+            attrs.update(source="edf_power_perks", window_start=start.isoformat(),
+                         window_end=end.isoformat(), next_change=end.isoformat())
+            return 0.0, attrs
+    next_perks = next((start for start, _ in edf_windows if start > current_time), None)
+    if next_perks:
+        attrs["next_change"] = next_perks.isoformat()
     supplier = (parse_rates(client.state_optional(tariff["import_current_day_rates"])) +
                 parse_rates(client.state_optional(tariff["import_next_day_rates"])))
     active_supplier = next((r for r in supplier if r["start"] <= now < r["end"]), None)
@@ -983,16 +1080,19 @@ def effective_import_price(client: HAClient, cfg: Config, now: datetime) -> tupl
     )
     # An effective window can contain a supplier boundary at which the price
     # stays constant. The next boundary is nevertheless a safe refresh point.
+    end = current["end"]
+    if next_perks and next_perks < end.astimezone(timezone.utc):
+        end = next_perks
     attrs.update(window_start=current["start"].isoformat(),
-                 window_end=current["end"].isoformat(),
-                 next_change=current["end"].isoformat(),
+                 window_end=end.isoformat(),
+                 next_change=end.isoformat(),
                  source="manual_override" if manual else "supplier",
                  manual_override_active=manual)
     return round(float(current["rate_p"]), 4), attrs
 
 
-def publish_effective_import_price(client: HAClient, cfg: Config, now: datetime) -> None:
-    value, attrs = effective_import_price(client, cfg, now)
+def publish_effective_import_price(client: HAClient, cfg: Config, now: datetime, *, edf_windows=None) -> None:
+    value, attrs = effective_import_price(client, cfg, now, edf_windows=edf_windows)
     client.publish(PRICE_ENTITY, value, attrs)
 
 
@@ -1579,7 +1679,7 @@ def simulate_battery(slot: dict[str, Any], batt: dict[str, Any], soc_kwh: float,
 
 # ---------- Actual-day summary ----------
 
-def actual_today(client: HAClient, cfg: Config, now: datetime, import_rates: list[dict[str, Any]], export_rates: list[dict[str, Any]], completed_dispatches: list[tuple[datetime, datetime]], cheap_rate_p: float | None, imp_e: str, exp_e: str) -> tuple[dict[str, float], dict[str, Any]]:
+def actual_today(client: HAClient, cfg: Config, now: datetime, import_rates: list[dict[str, Any]], export_rates: list[dict[str, Any]], completed_dispatches: list[tuple[datetime, datetime]], cheap_rate_p: float | None, imp_e: str, exp_e: str, *, edf_windows=()) -> tuple[dict[str, float], dict[str, Any]]:
     load_e = cfg.section("load")["energy_total_kwh"]
     pv_e = cfg.section("solar")["energy_total_kwh"]
     ch_e = cfg.section("ashp")["ch_energy_total_kwh"]
@@ -1609,6 +1709,7 @@ def actual_today(client: HAClient, cfg: Config, now: datetime, import_rates: lis
         er = closest_rate_at(export_rates, a, b)
         if any(interval_overlaps(a, b, ds, de) for ds, de in completed_dispatches) and cheap_rate_p is not None:
             ir = cheap_rate_p
+        ir = power_perks_rate(ir, a, b, edf_windows)
         if ir is not None and imp is not None:
             totals["import_cost_p"] += imp * ir
         if er is not None and exp is not None:
@@ -1736,6 +1837,8 @@ def make_forecast(client: HAClient, store: Store, cfg: Config, now: datetime) ->
 
     # Tariffs.
     t = cfg.section("tariff")
+    edf_windows = edf_power_perks_windows(client, t, now)
+    edf_overrides = edf_zero_price_overrides(edf_windows)
     import_current_day = client.state_optional(t["import_current_day_rates"])
     import_next_day = client.state_optional(t["import_next_day_rates"])
     export_current_day = client.state_optional(t["export_current_day_rates"])
@@ -1797,17 +1900,20 @@ def make_forecast(client: HAClient, store: Store, cfg: Config, now: datetime) ->
     override_path = Path(os.environ.get("MANUAL_TARIFF_WINDOWS_PATH", "/data/manual_tariff_windows.json"))
     try:
         if override_path.exists():
-            override_windows = json.loads(override_path.read_text())
+            saved_windows = json.loads(override_path.read_text())
+            if not isinstance(saved_windows, list):
+                raise ValueError("windows must be a list")
+            override_windows = saved_windows
     except (OSError, ValueError) as exc:
         overrides_read = False
         reasons.append(f"Manual import override read failed: {exc}")
     if override_windows:
         try:
-            if not isinstance(override_windows, list):
-                raise ValueError("windows must be a list")
             import_rates = apply_manual_import_overrides(supplier_import_rates, override_windows)
         except (ValueError, TypeError, AttributeError) as exc:
             import_rates = supplier_import_rates
+            override_windows = []
+            overrides_read = False
             reasons.append(f"Manual import override rejected: {exc}")
 
     overnight_blocks = find_overnight_blocks(supplier_import_rates, tz)
@@ -1880,14 +1986,21 @@ def make_forecast(client: HAClient, store: Store, cfg: Config, now: datetime) ->
     recurring_windows = tariff_calendar.regular_clock_windows(store, now, tz)
     if not recurring_windows and selected_offpeak:
         recurring_windows = [(selected_offpeak[0], selected_offpeak[1])]
+    confirmed_overrides = override_windows + edf_overrides
     zero_import_windows = confirmed_zero_import_windows(
-        published_import_rates, override_windows, now, horizon_end, recurring_windows
-    )
+        published_import_rates, confirmed_overrides, now, horizon_end, recurring_windows
+    ) if overrides_read else []
     appliance_zero_import_windows = confirmed_zero_import_windows(
-        published_import_rates, override_windows, now, horizon_end
+        published_import_rates, confirmed_overrides, now, horizon_end
+    ) if overrides_read else []
+    edf_charge_windows = confirmed_zero_import_windows(
+        [], edf_overrides, now, horizon_end, recurring_windows + protected_regular
+    )
+    dated_charge_windows = confirmed_zero_import_windows(
+        [], override_windows + edf_charge_windows, now, horizon_end
     ) if overrides_read else []
     free_charge_windows = projected_free_charge_windows(
-        zero_import_windows if minimise_export else override_windows,
+        zero_import_windows if minimise_export else dated_charge_windows,
         now, horizon_end, controller_status, recurring_windows if minimise_export else protected_regular,
         axle_event=axle_event, confirmed_ev=confirmed_ev,
     )
@@ -1922,6 +2035,7 @@ def make_forecast(client: HAClient, store: Store, cfg: Config, now: datetime) ->
         er = rate_at(export_rates, s, e)
         if any(interval_overlaps(s, e, ds, de) for ds, de in planned) and cheap_rate_p is not None:
             ir = cheap_rate_p
+        ir = power_perks_rate(ir, s, e, edf_windows)
 
         ev_kwh = ev_energy_for_slot(s, e, planned_details, learned_ev_kw)
         slot = {
@@ -2042,7 +2156,10 @@ def make_forecast(client: HAClient, store: Store, cfg: Config, now: datetime) ->
             overnight_start_soc_no_slots = int(round(100 * no_slots_soc_kwh / batt["capacity"])) if no_slots_output else int(round(batt["soc"]))
 
     # Today actual + forecast summaries.
-    actual, actual_extremes = actual_today(client, cfg, now, import_rates, export_rates, completed, cheap_rate_p, imp_e, exp_e)
+    actual, actual_extremes = actual_today(
+        client, cfg, now, import_rates, export_rates, completed, cheap_rate_p, imp_e, exp_e,
+        edf_windows=edf_windows,
+    )
 
     def sum_slot_list(slot_list: list[dict[str, Any]], soc_points_all: list[dict[str, Any]], day: date) -> tuple[dict[str, float], dict[str, Any]]:
         ss = [x for x in slot_list if parse_dt(x["start"]).astimezone(tz).date() == day]
@@ -2174,6 +2291,8 @@ def make_forecast(client: HAClient, store: Store, cfg: Config, now: datetime) ->
         },
         "tomorrow": {**tomorrow_fc, **tomorrow_ext},
         "manual_import_overrides": override_windows,
+        "edf_power_perks_windows": edf_overrides,
+        "confirmed_dated_zero_import_windows": dated_charge_windows,
         "confirmed_zero_import_windows": zero_import_windows,
         "confirmed_appliance_zero_import_windows": appliance_zero_import_windows,
         "battery_efficiency": {"charge": charge_eff, "discharge": discharge_eff},
@@ -2375,9 +2494,14 @@ def restore_last_forecast(client: HAClient, now: datetime) -> tuple[str | None, 
         payload = json.loads(LAST_FORECAST_PATH.read_text())
         generated = parse_dt(payload["attributes"]["forecast_generated_at"])
         age_m = (now.astimezone(timezone.utc) - generated.astimezone(timezone.utc)).total_seconds() / 60
-        # Restored forecasts may predate edits to the tariff. Wait for a live
-        # calculation before granting permission to run an appliance.
+        # A saved forecast cannot confirm that EDF events still exist or grant
+        # permission to run an appliance. Wait for a live calculation.
         payload["attributes"].pop("confirmed_appliance_zero_import_windows", None)
+        payload["attributes"].pop("confirmed_dated_zero_import_windows", None)
+        if payload["attributes"].get("edf_power_perks_windows"):
+            payload["attributes"]["confirmed_zero_import_windows"] = []
+            payload["attributes"]["projected_free_charge_windows"] = []
+            payload["attributes"]["forecast_free_charge_no_slots"] = []
         client.publish(OUTPUT_ENTITY, payload["state"], payload["attributes"])
         return generated.isoformat(), age_m <= PERSISTED_FORECAST_STALE_MINUTES
     except Exception as exc:
@@ -2432,6 +2556,7 @@ def wait_until_scheduled_or_refresh(
     cfg: Config,
     tz: ZoneInfo,
     last_processed_refresh_id: int,
+    last_edf_windows: list[dict[str, Any]] | None = None,
 ) -> tuple[str, int]:
     """Wait for the next wall-clock forecast boundary, but wake early for a controller refresh."""
     now = datetime.now(tz)
@@ -2442,10 +2567,14 @@ def wait_until_scheduled_or_refresh(
     poll_seconds = 5.0
     override_path = Path(os.environ.get("MANUAL_TARIFF_WINDOWS_PATH", "/data/manual_tariff_windows.json"))
     initial_override_mtime = override_path.stat().st_mtime_ns if override_path.exists() else None
+    tariff = cfg.section("tariff")
     while True:
         now = datetime.now(tz)
         try:
-            publish_effective_import_price(client, cfg, now)
+            edf_windows = edf_power_perks_windows(client, tariff, now)
+            if last_edf_windows is not None and edf_zero_price_overrides(edf_windows) != last_edf_windows:
+                return "edf_power_perks_changed", controller_refresh_request_id(client, cfg)
+            publish_effective_import_price(client, cfg, now, edf_windows=edf_windows)
         except Exception as exc:
             LOG.warning("Current import price refresh failed: %s", exc)
         current_override_mtime = override_path.stat().st_mtime_ns if override_path.exists() else None
@@ -2594,7 +2723,8 @@ def main() -> None:
             continue
 
         trigger, requested_id = wait_until_scheduled_or_refresh(
-            client, cfg, tz, last_processed_refresh_id
+            client, cfg, tz, last_processed_refresh_id,
+            payload["attributes"]["edf_power_perks_windows"] if published else None,
         )
         LOG.debug("Next forecast trigger=%s request_id=%s", trigger, requested_id)
 

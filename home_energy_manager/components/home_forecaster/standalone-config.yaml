@@ -65,6 +65,7 @@ options:
     export_current_rate: ''
     import_current_day_rates: ''
     import_next_day_rates: ''
+    edf_free_electricity_events: auto
     export_current_day_rates: ''
     export_next_day_rates: ''
     intelligent_dispatching: ''
@@ -128,6 +129,7 @@ schema:
     export_current_rate: str
     import_current_day_rates: str
     import_next_day_rates: str
+    edf_free_electricity_events: str?
     export_current_day_rates: str
     export_next_day_rates: str
     intelligent_dispatching: str

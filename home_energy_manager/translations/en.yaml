@@ -235,6 +235,9 @@ configuration:
       import_next_day_rates:
         name: Tomorrow's import rates
         description: Select the entity whose attributes provide tomorrow's timed import rates.
+      edf_free_electricity_events:
+        name: EDF free electricity events
+        description: Use auto to find the EDF event entity, enter its entity ID, or enter off to disable automatic Power Perks periods.
       manual_import_overrides_entity:
         name: Manual import-price overrides
         description: Optional Home Assistant sensor whose windows attribute lists dated import-price overrides. These change forecast prices only, not the regular overnight charging window.
