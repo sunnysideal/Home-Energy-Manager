@@ -2,11 +2,12 @@
 
 import asyncio
 import math
-from datetime import timedelta
+from datetime import datetime, time, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 SLOT = timedelta(minutes=30)
 CUTOFF_MARGIN = timedelta(minutes=5)
+SCHEDULE_ENTITY = 'sensor.home_energy_manager_dhw_top_up'
 WEEKDAYS = ('monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday')
 
 
@@ -33,6 +34,28 @@ class DhwTopUp:
         self.schedule_prefix = config.get('dhw_schedule_prefix')
         self.slot = None
         self.completed_slot = None
+
+    async def scheduled_checks(self, now):
+        """Date each scheduled start in real time without consulting the tariff."""
+        if not all((self.mode, self.temperature, self.target, self.schedule_prefix)):
+            return None
+        day = now.astimezone(self.tz).date()
+        start = datetime.combine(day - timedelta(days=1), time.min, self.tz).astimezone(timezone.utc)
+        end = datetime.combine(day + timedelta(days=2), time.min, self.tz).astimezone(timezone.utc)
+        bits = [schedule_bit(self.schedule_prefix, (start + i * SLOT).astimezone(self.tz))
+                for i in range((end - start) // SLOT)]
+        entities = dict.fromkeys((self.mode, self.temperature, self.target, *(entity for entity, _ in bits)))
+        states = dict(zip(entities, await asyncio.gather(*(self.read_state(entity) for entity in entities))))
+        mode = str(states[self.mode]).lower()
+        if mode in ('on', 'off'):
+            return []
+        if mode != 'schedule' or any(number(states[entity]) is None for entity in (self.temperature, self.target)):
+            return None
+        enabled = [self._enabled(states[entity], bit) for entity, bit in bits]
+        if None in enabled:
+            return None
+        return [(start + (i + 1) * SLOT).isoformat() for i, (before, after) in
+                enumerate(zip(enabled, enabled[1:]), 1) if before is False and after is True]
 
     async def allowed(self, now, cheap_start, deadline):
         if not all((self.mode, self.temperature, self.target, self.schedule_prefix)):

@@ -492,6 +492,14 @@ The heat pump gets a 30-minute head start on each scheduled run. Consecutive ena
 
 Cheap electricity means a confirmed effective import price at or below the regular off-peak rate, including confirmed free periods. If the regular off-peak rate cannot be verified, only confirmed 0 p/kWh periods qualify. Forecast-only prices and planned EV dispatches do not qualify.
 
+### Immersion energy accounting
+
+Under **Configuration → Domestic hot water**, set **Immersion energy total** (`dhw.immersion_energy_total`) to a cumulative immersion-only electricity sensor in Wh or kWh. Use a sensor with `total` or `total_increasing` state class and Recorder history. The whole-house load sensor must include the immersion, and the ASHP electricity meters must exclude it.
+
+The Home Forecaster rebuilds the household baseline without immersion and also excludes immersion from its recent-load correction. `sensor.home_energy_forecast` shows `immersion_kwh` separately from ASHP `dhw_kwh` in the half-hour forecast and daily summaries. The daily summaries also show ordinary household consumption as `baseline_kwh`. Measured immersion remains part of measured total house load and grid consumption.
+
+With **Scheduled DHW immersion top-up** enabled, HEMS learns how much energy those top-ups use at each point in a confirmed cheap window, including eligible windows where the immersion did not run. It needs at least three metered examples for each part of a window. Estimates are included in total forecast load, battery SOC, grid import and cost; unlearned portions show `null` and contribute no estimate. Look at `immersion_forecast_status` for the learning state. Immersion energy is still measured and kept out of the baseline when scheduled top-up is disabled.
+
 ### Current effective import price
 
 The Home Energy Forecaster publishes `sensor.home_energy_effective_import_price` with the current grid-import price in **p/kWh**. Its state incorporates manual import-price overrides and EDF Power Perks periods. It works in forecast-only mode.

@@ -295,6 +295,9 @@ configuration:
       energy_total_kwh:
         name: DHW energy total
         description: Select the cumulative heat-pump electrical energy sensor for domestic hot water only, in kWh.
+      immersion_energy_total:
+        name: Immersion energy total
+        description: Optional cumulative immersion-only electricity sensor in Wh or kWh. Use it when whole-house load includes the immersion and heat-pump metering excludes it.
       mode:
         name: DHW mode
         description: Select the entity that reports the current DHW operating mode, such as Off, On or Schedule.

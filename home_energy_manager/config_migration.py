@@ -281,6 +281,7 @@ def build_canonical(raw: dict[str, Any], diagnostics: MigrationDiagnostics) -> d
         ("dhw.energy_total_kwh", ("ashp_forecaster.dhw_energy_entity", "home_forecaster.ashp.dhw_energy_total_kwh"), "sensor.ashp_electrical_energy_dhw"),
         ("dhw.mode", ("ashp_forecaster.dhw_mode_entity",), "select.dhw_mode"),
         ("dhw.tank_temperature", ("ashp_forecaster.dhw_tank_temperature_entity",), "sensor.dhw_temperature"),
+        ("dhw.immersion_energy_total", (), ""),
         ("dhw.tank_upper_temperature", ("ashp_forecaster.dhw_tank_upper_temperature_entity",), ""),
         ("dhw.tank_lower_temperature", ("ashp_forecaster.dhw_tank_lower_temperature_entity",), ""),
         ("dhw.ambient_temperature", ("ashp_forecaster.dhw_ambient_temperature_entity",), ""),
@@ -309,6 +310,7 @@ def build_canonical(raw: dict[str, Any], diagnostics: MigrationDiagnostics) -> d
         "dhw_tank_temperature_entity",
         "dhw_target_temperature_entity",
         "dhw_schedule_prefix",
+        "publish_dhw_top_up_schedule",
     }
     for key, value in controller.items():
         if key not in plumbing:
@@ -468,6 +470,16 @@ def apply_canonical(runtime: dict[str, Any], canonical: dict[str, Any]) -> None:
     ctl["dhw_tank_temperature_entity"] = dhw.get("tank_temperature", "")
     ctl["dhw_target_temperature_entity"] = dhw.get("target_temperature", "")
     ctl["dhw_schedule_prefix"] = dhw.get("schedule_prefix", "")
+    immersion_meter = dhw.get("immersion_energy_total", "")
+    hf["immersion"] = {
+        "energy_total": immersion_meter,
+        "scheduled_top_up": (
+            ctl.get("immersion_dhw_top_up_enabled") is True
+            and bool(ctl.get("immersion_heater_switch_entity"))
+            and ctl.get("operation_mode") in ("minimise_export", "maximise_export", "export_generated")
+        ),
+    }
+    ctl["publish_dhw_top_up_schedule"] = bool(immersion_meter)
 
 
 def migrate_runtime_options(raw_options: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any], MigrationDiagnostics]:

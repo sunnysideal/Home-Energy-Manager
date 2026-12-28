@@ -1,5 +1,5 @@
 name: Home Energy Manager
-version: 0.1.154
+version: 0.1.155
 slug: home_energy_manager
 description: ASHP forecasting, whole-home energy forecasting, Axle event integration and battery control in one add-on, with components kept strictly separate.
 arch: [aarch64, amd64]
@@ -114,6 +114,7 @@ options:
     ch_schedule_prefix: number.heatpump_heatpump_schedule_
   dhw:
     energy_total_kwh: sensor.ashp_electrical_energy_dhw
+    immersion_energy_total: ''
     mode: select.dhw_mode
     tank_temperature: sensor.dhw_temperature
     tank_upper_temperature: ''
@@ -279,6 +280,7 @@ schema:
     ch_schedule_prefix: str?
   dhw:
     energy_total_kwh: str
+    immersion_energy_total: str?
     mode: str
     tank_temperature: str
     tank_upper_temperature: str?
