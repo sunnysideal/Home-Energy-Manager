@@ -4,7 +4,7 @@ import asyncio
 import logging
 from datetime import datetime, timedelta, timezone
 
-from controller_dhw_top_up import CUTOFF_MARGIN, DhwTopUp
+from controller_dhw_top_up import CUTOFF_MARGIN, SCHEDULE_ENTITY, SLOT, DhwTopUp
 from controller_free_electricity import merge_zero_import_windows
 from controller_utils import parse_dt
 
@@ -68,6 +68,7 @@ class ImmersionHeater:
         self.permitted_until = None
         self.top_up = (DhwTopUp(config, self._entity_state)
                        if config.get('immersion_dhw_top_up_enabled') is True else None)
+        self.publish_schedule = bool(self.top_up and config.get('publish_dhw_top_up_schedule'))
 
     def now(self):
         return datetime.now(timezone.utc)
@@ -169,7 +170,26 @@ class ImmersionHeater:
             await self._off()
         return next_boundary
 
+    async def _publish_schedule(self, stop):
+        while not stop.is_set():
+            now = self.now()
+            checks = await self.top_up.scheduled_checks(now)
+            completed = self.top_up.completed_slot
+            await self._request(self.ha.publish, SCHEDULE_ENTITY, 'ready' if checks is not None else 'unavailable', {
+                'friendly_name': 'Scheduled DHW immersion top-ups',
+                'generated_at': now.isoformat(),
+                'checks': checks,
+                'completed_check': (completed + SLOT).isoformat() if completed is not None else None,
+                'cutoff_margin_seconds': int(CUTOFF_MARGIN.total_seconds()),
+                'check_window_seconds': int(SLOT.total_seconds()),
+            })
+            try:
+                await asyncio.wait_for(stop.wait(), timeout=60)
+            except TimeoutError:
+                pass
+
     async def run(self, stop):
+        publisher = asyncio.create_task(self._publish_schedule(stop)) if self.publish_schedule else None
         try:
             while not stop.is_set():
                 boundary = await self.reconcile(stop)
@@ -181,4 +201,10 @@ class ImmersionHeater:
                 except TimeoutError:
                     pass
         finally:
-            await self._off()
+            if publisher:
+                publisher.cancel()
+            try:
+                await self._off()
+            finally:
+                if publisher:
+                    await asyncio.gather(publisher, return_exceptions=True)

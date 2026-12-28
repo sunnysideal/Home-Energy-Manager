@@ -1,0 +1,113 @@
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+import pytest
+
+from components.home_forecaster.app import main as home
+from components.home_forecaster.app.immersion_forecast import ImmersionMeter, SCHEDULE_ENTITY, estimate
+from config_migration import migrate_runtime_options
+
+UTC = timezone.utc
+START = datetime(2026, 12, 28, 4, tzinfo=UTC)
+HALF = timedelta(minutes=30)
+METER = "sensor.dhw_immersion_meter"
+LOAD = "sensor.house_load"
+
+
+def rows(*samples):
+    return [{"last_changed": at.isoformat(), "state": str(value)} for at, value in samples]
+
+
+class Client:
+    def __init__(self):
+        self.states = {METER: {"state": "101500", "attributes": {
+            "unit_of_measurement": "Wh", "state_class": "total_increasing",
+        }}}
+        self.history_rows = {}
+
+    def state_optional(self, entity):
+        return self.states.get(entity)
+
+    def history(self, entities, start, end, timeout):
+        return {e: self.history_rows.get(e, []) for e in entities}
+
+
+def test_meter_does_not_invent_energy_or_zeros_across_bad_readings():
+    meter = ImmersionMeter.from_entity(Client(), METER)
+    end = START + HALF
+    good = rows((START, 1000), (end, 1500))
+    assert meter.series({METER: good})(START, end) == 0.5
+    assert meter.series({METER: good[:1]})(START, end) == 0
+    for bad in ("unavailable", 0):
+        broken = [*good, *rows((START + timedelta(minutes=5), bad))]
+        assert meter.series({METER: broken})(START, end) is None
+    assert meter.series({})(START, end) is None
+
+
+def test_immersion_is_measured_but_excluded_from_household_baseline(monkeypatch, tmp_path):
+    monkeypatch.syspath_prepend(str(Path(home.__file__).parent))
+    runtime, *_ = migrate_runtime_options({
+        "dhw": {"immersion_energy_total": METER},
+        "inverter": {"house_load_energy_total_kwh": LOAD},
+        "energy_strategy": {
+            "operation_mode": "minimise_export",
+            "immersion_dhw_top_up_enabled": True,
+            "immersion_heater_switch_entity": "switch.immersion",
+        },
+    })
+    assert runtime["controller"]["publish_dhw_top_up_schedule"]
+    assert runtime["home_forecaster"]["immersion"]["scheduled_top_up"]
+    cfg = home.Config(runtime["home_forecaster"])
+    store = home.Store(tmp_path / "model.sqlite")
+    client = Client()
+    midnight = START.replace(hour=0)
+    end = START + HALF
+    client.history_rows = {
+        LOAD: rows((midnight, 600), (START, 601), (end, 603)),
+        METER: rows((midnight, 100000), (end, 101500)),
+    }
+    home.model_day(client, store, cfg, START.date(), ZoneInfo("Europe/London"))
+    assert store.baseline_samples("04:00")[0]["baseline_kwh"] == pytest.approx(0.5)
+    assert store.fallback(START.date(), f"immersion:{METER}", "04:00") == 1.5
+
+    actual, _ = home.actual_today(client, cfg, end, [], [], [], None, "", "",
+                                  meter=ImmersionMeter.from_entity(client, METER))
+    assert actual["load_kwh"] == 3
+    assert actual["immersion_kwh"] == 1.5
+    assert actual["baseline_kwh"] == 1.5
+
+
+def test_forecast_learns_zero_runs_and_honours_the_exact_tariff_cutoff(tmp_path):
+    store = home.Store(tmp_path / "model.sqlite")
+    client = Client()
+    meter = ImmersionMeter.from_entity(client, METER)
+    now = START - HALF
+    end = START + HALF
+    client.states[SCHEDULE_ENTITY] = {"state": "ready", "attributes": {
+        "generated_at": now.isoformat(),
+        "checks": [START.isoformat(), end.isoformat()],
+        "cutoff_margin_seconds": 300,
+        "check_window_seconds": 1800,
+    }}
+    intervals = [(now, START), (START, end), (end, end + HALF)]
+    cheap = [{"start": now.isoformat(), "end": end.isoformat()}]
+    assert estimate(client, store, meter, True, now, intervals, cheap, 28) == ([0.0, None, 0.0], "learning")
+
+    for days, energy in enumerate((0.0, 1.0, 2.0), 1):
+        check = START - timedelta(days=days)
+        stop = check + timedelta(minutes=25)
+        store.immersion_history(METER, now - timedelta(days=28), [(check.isoformat(), stop.isoformat())])
+        store.save_fallback(check.date(), f"immersion:{METER}", check, "04:00", energy)
+    store.commit()
+    values, status = estimate(client, store, meter, True, now, intervals, cheap, 28)
+    assert status == "ready"
+    assert values == pytest.approx([0, 1, 0])
+
+    # A shorter cheap period uses only its available fraction of the learned load.
+    short = [{"start": now.isoformat(), "end": (START + timedelta(minutes=15)).isoformat()}]
+    values, _ = estimate(client, store, meter, True, now, intervals, short, 28)
+    assert values == pytest.approx([0, 0.4, 0])
+    assert estimate(client, store, meter, True, now + timedelta(minutes=4), intervals, cheap, 28) == (
+        [None, None, None], "schedule_or_meter_unavailable",
+    )

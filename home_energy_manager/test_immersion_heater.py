@@ -6,7 +6,7 @@ import pytest
 
 import controller_immersion_heater as heater_module
 from config_migration import migrate_runtime_options
-from controller_dhw_top_up import schedule_bit
+from controller_dhw_top_up import WEEKDAYS, schedule_bit
 from controller_immersion_heater import ImmersionHeater, tariff_deadlines
 
 START = datetime(2026, 12, 27, 23, 30, tzinfo=timezone.utc)
@@ -276,5 +276,28 @@ def test_dhw_top_up_waits_30_elapsed_minutes_across_the_autumn_clock_change():
         await check(check_at - timedelta(seconds=1), slot, 'off')
         await check(check_at + timedelta(seconds=2), check_at + timedelta(seconds=1), 'off')
         await check(check_at + timedelta(seconds=3), slot, 'on')
+
+    asyncio.run(run())
+
+
+def test_schedule_for_forecaster_dates_each_check_once():
+    async def run():
+        runtime, *_ = migrate_runtime_options({'energy_strategy': {'immersion_dhw_top_up_enabled': True}})
+        config = runtime['controller']
+        ha = HomeAssistant()
+        heater = ImmersionHeater(ha, SWITCH, FORECAST, config)
+        prefix = config['dhw_schedule_prefix']
+        ha.states = {f'{prefix}{day}_{half}': '0' for day in WEEKDAYS for half in ('am', 'pm')}
+        ha.states.update({
+            config['dhw_mode_entity']: 'Schedule',
+            config['dhw_tank_temperature_entity']: '50',
+            config['dhw_target_temperature_entity']: '52',
+            prefix + 'sunday_pm': str(1 << 23),
+            prefix + 'monday_am': str((1 << 0) | (1 << 3)),
+        })
+        assert await heater.top_up.scheduled_checks(START + timedelta(hours=1)) == [
+            '2026-12-28T00:00:00+00:00',
+            '2026-12-28T02:00:00+00:00',
+        ]
 
     asyncio.run(run())

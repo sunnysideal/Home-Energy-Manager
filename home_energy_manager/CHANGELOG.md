@@ -1,5 +1,9 @@
 # Release notes
 
+## 0.1.155
+
+- Added optional immersion energy metering. Measured immersion use is excluded from the everyday household baseline and reported separately. Scheduled top-ups are learned from metered history and included in load, battery, grid and cost forecasts.
+
 ## 0.1.154
 
 - Added optional immersion top-ups for any scheduled EcoNext hot-water slot during confirmed cheap electricity. Each slot gives the heat pump a 30-minute head start. The immersion uses the EcoNext cylinder temperature and live target, and stops five minutes before cheap electricity ends at the latest.

@@ -171,6 +171,12 @@ class Store:
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS immersion_opportunities (
+                meter TEXT NOT NULL,
+                start TEXT NOT NULL,
+                end TEXT NOT NULL,
+                PRIMARY KEY(meter, start)
+            );
             CREATE TABLE IF NOT EXISTS forecast_snapshots (
                 day TEXT PRIMARY KEY,
                 captured_at TEXT NOT NULL,
@@ -224,6 +230,21 @@ class Store:
             (profile,),
         ).fetchall()
         return [float(r["energy_kwh"]) for r in rows]
+
+    def immersion_history(self, entity: str, cutoff: datetime, observed: list[tuple[str, str]]):
+        with self.db:
+            self.db.execute("DELETE FROM immersion_opportunities WHERE start < ?", (cutoff.isoformat(),))
+            self.db.executemany(
+                "INSERT OR IGNORE INTO immersion_opportunities(meter,start,end) VALUES(?,?,?)",
+                [(entity, start, end) for start, end in observed],
+            )
+        windows = {datetime.fromisoformat(row["start"]): datetime.fromisoformat(row["end"])
+                   for row in self.db.execute("SELECT start,end FROM immersion_opportunities WHERE meter=?", (entity,))}
+        loads = {datetime.fromisoformat(row["start_iso"]): row["energy_kwh"]
+                 for row in self.db.execute(
+                     "SELECT start_iso,energy_kwh FROM fallback_slots WHERE profile=?", (f"immersion:{entity}",)
+                 )}
+        return windows, loads
 
     def prune_before(self, day: date) -> None:
         ds = day.isoformat()
@@ -488,16 +509,26 @@ def normalise_rate_p(value: Any) -> float | None:
 
 # ---------- Historical model building ----------
 
+def immersion_meter(client: HAClient, cfg: Config):
+    entity = str(cfg.section("immersion").get("energy_total") or "").strip()
+    if not entity:
+        return None
+    from immersion_forecast import ImmersionMeter
+    return ImmersionMeter.from_entity(client, entity)
+
+
 def model_day(client: HAClient, store: Store, cfg: Config, day: date, tz: ZoneInfo) -> None:
     load_e = cfg.section("load")["energy_total_kwh"]
     ch_e = cfg.section("ashp")["ch_energy_total_kwh"]
     dhw_e = cfg.section("ashp")["dhw_energy_total_kwh"]
     pv_e = cfg.section("solar")["energy_total_kwh"]
     ev_e = str(cfg.section("ev").get("energy_total_kwh") or "").strip()
-    entities = [load_e, ch_e, dhw_e, pv_e] + ([ev_e] if ev_e else [])
+    meter = immersion_meter(client, cfg)
+    entities = [load_e, ch_e, dhw_e, pv_e] + ([ev_e] if ev_e else []) + ([meter.entity] if meter else [])
     start, end = day_bounds(day, tz)
     # Ask for a little lead-in so a state before midnight is available for nearest-before differencing.
     hist = client.history(entities, start - timedelta(hours=2), end, timeout=90)
+    immersion_energy = meter.series(hist) if meter else None
     store.clear_day(day)
     boundaries = real_half_hours(start, end)
     min_slot_kwh = float(cfg.setting("minimum_baseline_w", 200)) / 1000.0 * 0.5
@@ -510,12 +541,15 @@ def model_day(client: HAClient, store: Store, cfg: Config, day: date, tz: ZoneIn
         pv = diff_cumulative(hist.get(pv_e, []), a, b)
         ch = 0.0 if ch_raw is None else ch_raw
         dhw = 0.0 if dhw_raw is None else dhw_raw
+        immersion = immersion_energy(a, b) if immersion_energy else 0.0
 
         # Baseline is the battery-side house load. EV is modelled separately at
         # the true-grid boundary and therefore is not subtracted here.
-        if load is not None:
-            baseline = max(min_slot_kwh, load - ch - dhw)
+        if load is not None and immersion is not None:
+            baseline = max(min_slot_kwh, load - ch - dhw - immersion)
             store.save_baseline(day, a, slot_key(a), baseline)
+        if meter and immersion is not None:
+            store.save_fallback(day, f"immersion:{meter.entity}", a, slot_key(a), immersion)
         if ev_e:
             ev = diff_cumulative(hist.get(ev_e, []), a, b)
             if ev is not None and ev >= 0:
@@ -1247,13 +1281,14 @@ def battery_without_forced_slots(batt: dict[str, Any]) -> dict[str, Any]:
 
 # ---------- Live history and recent correction ----------
 
-def recent_baseline_multiplier(client: HAClient, store: Store, cfg: Config, now: datetime) -> float:
+def recent_baseline_multiplier(client: HAClient, store: Store, cfg: Config, now: datetime, *, meter=None) -> float:
     load_e = cfg.section("load")["energy_total_kwh"]
     ch_e = cfg.section("ashp")["ch_energy_total_kwh"]
     dhw_e = cfg.section("ashp")["dhw_energy_total_kwh"]
     start = now - timedelta(hours=RECENT_LOOKBACK_HOURS + 1)
-    entities = [load_e, ch_e, dhw_e]
+    entities = [load_e, ch_e, dhw_e] + ([meter.entity] if meter else [])
     hist = client.history(entities, start, now, timeout=45)
+    immersion_energy = meter.series(hist) if meter else None
     floor = float(cfg.setting("minimum_baseline_w", 200)) / 1000 * 0.5
     now_floor = now.replace(minute=(now.minute // 30) * 30, second=0, microsecond=0)
     boundaries = [now_floor - timedelta(minutes=30 * i) for i in range(4, -1, -1)]
@@ -1261,11 +1296,12 @@ def recent_baseline_multiplier(client: HAClient, store: Store, cfg: Config, now:
     valid = 0
     for a, b in zip(boundaries[:-1], boundaries[1:]):
         load = diff_cumulative(hist.get(load_e, []), a, b)
-        if load is None:
+        immersion = immersion_energy(a, b) if immersion_energy else 0.0
+        if load is None or immersion is None:
             continue
         ch = diff_cumulative(hist.get(ch_e, []), a, b) or 0.0
         dhw = diff_cumulative(hist.get(dhw_e, []), a, b) or 0.0
-        actual = max(floor, load - ch - dhw)
+        actual = max(floor, load - ch - dhw - immersion)
         expected = baseline_for(store, cfg, a, floor)
         actual_sum += actual
         expected_sum += expected
@@ -1687,14 +1723,15 @@ def simulate_battery(slot: dict[str, Any], batt: dict[str, Any], soc_kwh: float,
 
 # ---------- Actual-day summary ----------
 
-def actual_today(client: HAClient, cfg: Config, now: datetime, import_rates: list[dict[str, Any]], export_rates: list[dict[str, Any]], completed_dispatches: list[tuple[datetime, datetime]], cheap_rate_p: float | None, imp_e: str, exp_e: str, *, edf_windows=()) -> tuple[dict[str, float], dict[str, Any]]:
+def actual_today(client: HAClient, cfg: Config, now: datetime, import_rates: list[dict[str, Any]], export_rates: list[dict[str, Any]], completed_dispatches: list[tuple[datetime, datetime]], cheap_rate_p: float | None, imp_e: str, exp_e: str, *, edf_windows=(), meter=None) -> tuple[dict[str, float | None], dict[str, Any]]:
     load_e = cfg.section("load")["energy_total_kwh"]
     pv_e = cfg.section("solar")["energy_total_kwh"]
     ch_e = cfg.section("ashp")["ch_energy_total_kwh"]
     dhw_e = cfg.section("ashp")["dhw_energy_total_kwh"]
     soc_e = cfg.section("battery")["soc"]
     midnight, _ = day_bounds(now.date(), now.tzinfo)  # type: ignore[arg-type]
-    hist = client.history([load_e, pv_e, ch_e, dhw_e, imp_e, exp_e, soc_e], midnight - timedelta(hours=2), now, timeout=60)
+    entities = [load_e, pv_e, ch_e, dhw_e, imp_e, exp_e, soc_e] + ([meter.entity] if meter else [])
+    hist = client.history(entities, midnight - timedelta(hours=2), now, timeout=60)
 
     def total(entity: str) -> float:
         v = diff_cumulative(hist.get(entity, []), midnight, now)
@@ -1705,6 +1742,11 @@ def actual_today(client: HAClient, cfg: Config, now: datetime, import_rates: lis
         "import_kwh": total(imp_e), "export_kwh": total(exp_e),
         "import_cost_p": 0.0, "export_income_p": 0.0, "cost_p": 0.0,
     }
+    if meter:
+        immersion = meter.series(hist)(midnight, now)
+        totals["immersion_kwh"] = immersion
+        totals["baseline_kwh"] = (max(0.0, totals["load_kwh"] - totals["ch_kwh"] - totals["dhw_kwh"] - immersion)
+                                  if immersion is not None else None)
     boundaries = real_half_hours(midnight, now.replace(second=0, microsecond=0))
     if not boundaries or boundaries[-1] < now:
         boundaries.append(now)
@@ -1747,6 +1789,9 @@ def make_forecast(client: HAClient, store: Store, cfg: Config, now: datetime) ->
     # Critical baseline source check.
     if client.state_optional(cfg.section("load")["energy_total_kwh"]) is None:
         raise HAError("Critical whole-house cumulative load energy unavailable")
+    meter = immersion_meter(client, cfg)
+    if meter and not store.count_days("baseline_slots"):
+        raise HAError("No household baseline samples with immersion meter coverage")
 
     imp_e, exp_e, import_meter_source, export_meter_source = effective_grid_energy_entities(client, cfg)
     imp_state = client.state_optional(imp_e) if imp_e else None
@@ -1785,7 +1830,7 @@ def make_forecast(client: HAClient, store: Store, cfg: Config, now: datetime) ->
     # Baseline model + recent correction.
     recent_mult = 1.0
     try:
-        recent_mult = recent_baseline_multiplier(client, store, cfg, now)
+        recent_mult = recent_baseline_multiplier(client, store, cfg, now, meter=meter)
     except Exception as exc:
         reasons.append(f"Recent-load correction unavailable: using 1.0x ({exc})")
     baseline: list[float] = []
@@ -2005,6 +2050,18 @@ def make_forecast(client: HAClient, store: Store, cfg: Config, now: datetime) ->
         published_import_rates, confirmed_overrides, now, horizon_end,
         cheap_rate=selected_offpeak[2] if selected_offpeak else None,
     ) if overrides_read else []
+    immersion_values = [0.0] * len(starts)
+    immersion_status = None
+    if meter:
+        from immersion_forecast import estimate
+        intervals = [(s.astimezone(timezone.utc), s.astimezone(timezone.utc) + timedelta(hours=dh))
+                     for s, dh in zip(starts, durations_h)]
+        immersion_values, immersion_status = estimate(
+            client, store, meter, cfg.section("immersion").get("scheduled_top_up"), utc_now,
+            intervals, appliance_cheap_import_windows, int(cfg.setting("history_days", 28)),
+        )
+        if immersion_status == "schedule_or_meter_unavailable":
+            reasons.append("Immersion forecast unavailable: no current DHW schedule or usable cumulative energy meter")
     edf_charge_windows = confirmed_zero_import_windows(
         [], edf_overrides, now, horizon_end, recurring_windows + protected_regular
     )
@@ -2041,7 +2098,9 @@ def make_forecast(client: HAClient, store: Store, cfg: Config, now: datetime) ->
     overnight_start_soc: int | None = None
     overnight_start_soc_no_slots: int | None = None
 
-    for s, dh, base, ch, dhw, pv in zip(starts, durations_h, baseline, ch_values, dhw_values, pv_values):
+    for s, dh, base, ch, dhw, pv, immersion in zip(
+        starts, durations_h, baseline, ch_values, dhw_values, pv_values, immersion_values
+    ):
         e = (s.astimezone(timezone.utc) + timedelta(hours=dh)).astimezone(tz)
         ir = rate_at(import_rates, s, e)
         er = rate_at(export_rates, s, e)
@@ -2050,10 +2109,11 @@ def make_forecast(client: HAClient, store: Store, cfg: Config, now: datetime) ->
         ir = power_perks_rate(ir, s, e, edf_windows)
 
         ev_kwh = ev_energy_for_slot(s, e, planned_details, learned_ev_kw)
+        load_kwh = base + ch + dhw + (immersion or 0.0)
         slot = {
             "start_dt": s, "duration_h": dh, "baseline_kwh": base,
             "ch_kwh": ch, "dhw_kwh": dhw,
-            "load_kwh": base + ch + dhw, "pv_kwh": pv,
+            "load_kwh": load_kwh, "pv_kwh": pv,
         }
 
         # Current-programmed scenario.
@@ -2078,7 +2138,7 @@ def make_forecast(client: HAClient, store: Store, cfg: Config, now: datetime) ->
             "start": s.isoformat(),
             "baseline_kwh": round(base, 2), "ch_kwh": round(ch, 2), "dhw_kwh": round(dhw, 2),
             "ev_kwh": round(ev_kwh, 2),
-            "load_kwh": round(base + ch + dhw, 2), "pv_kwh": round(pv, 2),
+            "load_kwh": round(load_kwh, 2), "pv_kwh": round(pv, 2),
             "battery_kwh": round(batt_kwh, 2),
             "import_kwh": round(imp, 2), "export_kwh": round(exp, 2), "soc": pre_soc_pct,
             "import_rate_p": round(ir, 2) if ir is not None else None,
@@ -2086,6 +2146,8 @@ def make_forecast(client: HAClient, store: Store, cfg: Config, now: datetime) ->
             "cost_p": round(import_cost - export_income, 2),
             "battery_mode": mode,
         }
+        if meter:
+            out["immersion_kwh"] = round(immersion, 3) if immersion is not None else None
         output_slots.append(out)
         forecast_soc_points.append({"time": e.isoformat(), "soc": soc_pct})
 
@@ -2108,7 +2170,7 @@ def make_forecast(client: HAClient, store: Store, cfg: Config, now: datetime) ->
             "end": e.isoformat(),
             "baseline_kwh": round(base, 2), "ch_kwh": round(ch, 2), "dhw_kwh": round(dhw, 2),
             "ev_kwh": round(ev_kwh, 2),
-            "load_kwh": round(base + ch + dhw, 2), "pv_kwh": round(pv, 2),
+            "load_kwh": round(load_kwh, 2), "pv_kwh": round(pv, 2),
             "battery_kwh": round(no_batt_kwh, 2),
             "import_kwh": round(no_imp, 2), "export_kwh": round(no_exp, 2), "soc": no_pre_soc_pct,
             "import_rate_p": round(ir, 2) if ir is not None else None,
@@ -2116,6 +2178,8 @@ def make_forecast(client: HAClient, store: Store, cfg: Config, now: datetime) ->
             "cost_p": round(no_import_cost - no_export_income, 2),
             "battery_mode": battery_mode_for_slot(s, no_slots_batt, ignore_forced_slots=True),
         }
+        if meter:
+            no_out["immersion_kwh"] = out["immersion_kwh"]
         no_slots_output.append(no_out)
         no_slots_soc_points.append({"time": e.isoformat(), "soc": no_soc_pct})
 
@@ -2143,9 +2207,9 @@ def make_forecast(client: HAClient, store: Store, cfg: Config, now: datetime) ->
                     action = "idle:discharge_no_rate"
             elif not batt["eco"]:
                 action = "idle:eco_off"
-            elif pv > (base + ch + dhw) and soc_before_kwh >= batt["capacity"] - 1e-6:
+            elif pv > load_kwh and soc_before_kwh >= batt["capacity"] - 1e-6:
                 action = "idle:battery_full"
-            elif pv < (base + ch + dhw) and soc_before_kwh <= batt["capacity"] * batt["reserve"] / 100.0 + 1e-6:
+            elif pv < load_kwh and soc_before_kwh <= batt["capacity"] * batt["reserve"] / 100.0 + 1e-6:
                 action = "idle:reserve_reached"
             else:
                 action = "idle:no_net_flow"
@@ -2155,7 +2219,7 @@ def make_forecast(client: HAClient, store: Store, cfg: Config, now: datetime) ->
                 "soc_start=%d soc_end=%d no_slots_batt=%.3f no_slots_imp=%.3f no_slots_exp=%.3f "
                 "no_slots_soc_start=%d no_slots_soc_end=%d ir=%s er=%s",
                 s.isoformat(), action, mode, batt["eco"], active_pause_mode(s, batt), charge_target, discharge_target,
-                base, ch, dhw, base+ch+dhw, pv, batt_kwh, imp, exp, pre_soc_pct, soc_pct,
+                base, ch, dhw, load_kwh, pv, batt_kwh, imp, exp, pre_soc_pct, soc_pct,
                 no_batt_kwh, no_imp, no_exp, no_pre_soc_pct, no_soc_pct, ir, er
             )
 
@@ -2170,7 +2234,7 @@ def make_forecast(client: HAClient, store: Store, cfg: Config, now: datetime) ->
     # Today actual + forecast summaries.
     actual, actual_extremes = actual_today(
         client, cfg, now, import_rates, export_rates, completed, cheap_rate_p, imp_e, exp_e,
-        edf_windows=edf_windows,
+        edf_windows=edf_windows, meter=meter,
     )
 
     def sum_slot_list(slot_list: list[dict[str, Any]], soc_points_all: list[dict[str, Any]], day: date) -> tuple[dict[str, float], dict[str, Any]]:
@@ -2189,6 +2253,10 @@ def make_forecast(client: HAClient, store: Store, cfg: Config, now: datetime) ->
         }
         vals["cost_p"] = vals["import_cost_p"] - vals["export_income_p"]
         vals = {k: round(v, 2) for k, v in vals.items()}
+        if meter:
+            estimates = [x["immersion_kwh"] for x in ss]
+            vals["immersion_kwh"] = round(sum(estimates), 3) if None not in estimates else None
+            vals["baseline_kwh"] = round(sum(x["baseline_kwh"] for x in ss), 2)
         soc_points = [x for x in soc_points_all if parse_dt(x["time"]).astimezone(tz).date() == day]
         if soc_points:
             mn = min(soc_points, key=lambda x: x["soc"])
@@ -2217,6 +2285,10 @@ def make_forecast(client: HAClient, store: Store, cfg: Config, now: datetime) ->
     no_slots_tomorrow = controller_totals(no_slots_output, now.date() + timedelta(days=1))
     combined_keys = ["load_kwh", "ch_kwh", "dhw_kwh", "pv_kwh", "import_kwh", "export_kwh", "import_cost_p", "export_income_p", "cost_p"]
     total = {k: round(actual.get(k, 0.0) + today_fc.get(k, 0.0), 2) for k in combined_keys}
+    if meter:
+        for key, digits in (("immersion_kwh", 3), ("baseline_kwh", 2)):
+            measured, projected = actual[key], today_fc[key]
+            total[key] = round(measured + projected, digits) if None not in (measured, projected) else None
 
     # Full-day SOC extremes: actual history + forecast for today.
     today_ext = dict(actual_extremes)
@@ -2296,7 +2368,8 @@ def make_forecast(client: HAClient, store: Store, cfg: Config, now: datetime) ->
             },
         },
         "today": {
-            "actual": {k: round(v, 2) for k, v in actual.items()},
+            "actual": {k: round(v, 3 if k == "immersion_kwh" else 2) if v is not None else None
+                       for k, v in actual.items()},
             "forecast": today_fc,
             "total": total,
             **today_ext,
@@ -2320,6 +2393,8 @@ def make_forecast(client: HAClient, store: Store, cfg: Config, now: datetime) ->
             "tomorrow": no_slots_tomorrow,
         },
     }
+    if meter:
+        attrs["immersion_forecast_status"] = immersion_status
     return {"state": int(overnight_start_soc if overnight_start_soc is not None else batt["soc"]), "attributes": attrs}, reasons
 
 
@@ -2535,6 +2610,8 @@ def model_signature(cfg: Config) -> str:
         "dhw": cfg.section("ashp").get("dhw_energy_total_kwh"),
         "pv": cfg.section("solar").get("energy_total_kwh"),
     }
+    if cfg.section("immersion").get("energy_total"):
+        payload["immersion_energy_total"] = cfg.section("immersion")["energy_total"]
     return json.dumps(payload, sort_keys=True, separators=(",", ":"))
 
 
@@ -2627,12 +2704,17 @@ def main() -> None:
 
     # First startup or a learning-input/config change requires a full model rebuild.
     signature = model_signature(cfg)
+    meter_entity = str(cfg.section("immersion").get("energy_total") or "").strip()
+    if store.meta_get("baseline_immersion_meter", "") != meter_entity:
+        # Never mix baseline history from opposite sides of a metering change.
+        store.db.execute("DELETE FROM baseline_slots")
+        store.meta_set("baseline_immersion_meter", meter_entity)
     need_full_rebuild = store.count_days("baseline_slots") == 0 or store.meta_get("model_signature") != signature
     if need_full_rebuild:
         try:
             LOG.info("Building full history cache%s", " (model configuration changed)" if store.count_days("baseline_slots") else "")
             rebuild_models(client, store, cfg, now, force=True)
-            if store.count_days("baseline_slots") == 0:
+            if store.count_days("baseline_slots") == 0 and not meter_entity:
                 raise HAError("Model rebuild produced no usable baseline history")
             store.meta_set("model_signature", signature)
         except Exception as exc:
