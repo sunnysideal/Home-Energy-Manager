@@ -1,10 +1,12 @@
 import asyncio
 from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 import pytest
 
 import controller_immersion_heater as heater_module
 from config_migration import migrate_runtime_options
+from controller_dhw_top_up import schedule_bit
 from controller_immersion_heater import ImmersionHeater, tariff_deadlines
 
 START = datetime(2026, 12, 27, 23, 30, tzinfo=timezone.utc)
@@ -12,6 +14,7 @@ END = START + timedelta(minutes=10)
 SWITCH = 'switch.immersion_heater'
 FORECAST = 'sensor.home_energy_forecast'
 WINDOWS = 'confirmed_appliance_zero_import_windows'
+CHEAP_WINDOWS = 'confirmed_appliance_cheap_import_windows'
 
 
 def forecast(*windows, generated=START):
@@ -32,10 +35,13 @@ class HomeAssistant:
         self.turn_off_works = True
         self.turn_off_errors = False
         self.actions = []
+        self.states = {}
 
     async def state(self, entity):
         if entity == FORECAST:
             return self.forecast
+        if entity in self.states:
+            return {'state': self.states[entity]}
         assert entity == SWITCH
         self.actions.append(('read', self.switch))
         return {'state': self.switch}
@@ -154,5 +160,121 @@ def test_shutdown_verifies_switch_off():
         stop.set()
         await heater.run(stop)
         assert ha.actions[:2] == [('write', 'off'), ('read', 'off')]
+
+    asyncio.run(run())
+
+
+def test_each_cheap_dhw_slot_gets_a_top_up_using_the_live_target():
+    async def run():
+        runtime, *_ = migrate_runtime_options({'energy_strategy': {
+            'immersion_dhw_top_up_enabled': True,
+        }})
+        config = runtime['controller']
+        ha = HomeAssistant()
+        heater = ImmersionHeater(ha, SWITCH, FORECAST, config)
+        midnight = START + timedelta(minutes=30)
+        end = midnight + timedelta(hours=3)
+        temp = config['dhw_tank_temperature_entity']
+        target = config['dhw_target_temperature_entity']
+        prefix = config['dhw_schedule_prefix']
+        ha.states = {
+            config['dhw_mode_entity']: 'Schedule',
+            temp: '51',
+            target: '52',
+            prefix + 'sunday_pm': str(1 << 23),
+            prefix + 'monday_am': str((1 << 0) | (1 << 3)),
+        }
+        stop = asyncio.Event()
+
+        async def check(now, expected, cheap_start=START):
+            heater.now = lambda: now
+            ha.forecast = forecast(generated=now)
+            ha.forecast['attributes'][CHEAP_WINDOWS] = [window(cheap_start, end, rate=7)]
+            await heater.reconcile(stop)
+            assert ha.switch == expected
+
+        await check(START + timedelta(minutes=29), 'off')
+        await check(midnight, 'on')
+        ha.states[target] = '51'
+        await check(midnight + timedelta(seconds=5), 'off')
+        ha.states[temp] = '50'
+        # Target reached; do not cycle the relay for this slot.
+        await check(midnight + timedelta(seconds=10), 'off')
+        # The second contiguous block at midnight is not a new slot.
+        await check(midnight + timedelta(minutes=30), 'off')
+        # A single-block slot is eligible when its 30-minute head start has elapsed.
+        await check(midnight + timedelta(hours=2), 'on')
+        for minutes in (10, 20, 30, 40, 50):
+            await check(midnight + timedelta(hours=2, minutes=minutes), 'on')
+        await check(end - timedelta(minutes=5, seconds=1), 'on')
+        await check(end - timedelta(minutes=5), 'off')
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('missing', [
+    'dhw_mode_entity', 'dhw_tank_temperature_entity', 'dhw_target_temperature_entity', 'schedule',
+])
+def test_missing_econext_data_switches_off_an_active_top_up(missing):
+    async def run():
+        runtime, *_ = migrate_runtime_options({'energy_strategy': {
+            'immersion_dhw_top_up_enabled': True,
+        }})
+        config = runtime['controller']
+        ha = HomeAssistant()
+        heater = ImmersionHeater(ha, SWITCH, FORECAST, config)
+        slot = START - timedelta(minutes=30)
+        schedule, bit = schedule_bit(config['dhw_schedule_prefix'], slot.astimezone(ZoneInfo('Europe/London')))
+        ha.states = {
+            config['dhw_mode_entity']: 'Schedule',
+            config['dhw_tank_temperature_entity']: '50',
+            config['dhw_target_temperature_entity']: '52',
+            schedule: str(1 << bit),
+        }
+        ha.forecast['attributes'][CHEAP_WINDOWS] = [window(rate=7)]
+        heater.now = lambda: START
+        stop = asyncio.Event()
+        await heater.reconcile(stop)
+        assert ha.switch == 'on'
+        ha.states[config.get(missing, schedule)] = 'unavailable'
+        await heater.reconcile(stop)
+        assert ha.switch == 'off'
+        index = ha.actions.index(('write', 'off'))
+        assert ha.actions[index + 1] == ('read', 'off')
+
+    asyncio.run(run())
+
+
+def test_dhw_top_up_waits_30_elapsed_minutes_across_the_autumn_clock_change():
+    async def run():
+        runtime, *_ = migrate_runtime_options({'energy_strategy': {
+            'immersion_dhw_top_up_enabled': True,
+        }})
+        config = runtime['controller']
+        slot = datetime(2026, 10, 25, 0, 30, tzinfo=timezone.utc)  # 01:30 BST
+        check_at = slot + timedelta(minutes=30)  # 01:00 GMT
+        schedule = config['dhw_schedule_prefix'] + 'sunday_am'
+        ha = HomeAssistant()
+        ha.states = {
+            config['dhw_mode_entity']: 'Schedule',
+            config['dhw_tank_temperature_entity']: '50',
+            config['dhw_target_temperature_entity']: '52',
+            schedule: str(1 << 3),
+        }
+        heater = ImmersionHeater(ha, SWITCH, FORECAST, config)
+        stop = asyncio.Event()
+
+        async def check(now, cheap_start, expected):
+            heater.now = lambda: now
+            ha.forecast = forecast(generated=now)
+            ha.forecast['attributes'][CHEAP_WINDOWS] = [
+                window(cheap_start, check_at + timedelta(hours=1), rate=7),
+            ]
+            await heater.reconcile(stop)
+            assert ha.switch == expected
+
+        await check(check_at - timedelta(seconds=1), slot, 'off')
+        await check(check_at + timedelta(seconds=2), check_at + timedelta(seconds=1), 'off')
+        await check(check_at + timedelta(seconds=3), slot, 'on')
 
     asyncio.run(run())

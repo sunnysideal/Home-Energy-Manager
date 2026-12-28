@@ -3,6 +3,8 @@ from pathlib import Path
 import importlib.util
 import json
 
+import pytest
+
 MODULE_PATH = Path(__file__).resolve().parent / 'components' / 'home_forecaster' / 'app' / 'main.py'
 SPEC = importlib.util.spec_from_file_location('effective_import_price_forecaster', MODULE_PATH)
 forecaster = importlib.util.module_from_spec(SPEC)
@@ -87,6 +89,18 @@ def test_missing_supplier_window_is_unavailable(monkeypatch, tmp_path):
         Client([rate(BASE, BASE + timedelta(minutes=10), .07)]), Config(), BASE + timedelta(minutes=20))
     assert value == "unavailable"
     assert attrs["source"] == "unavailable"
+
+
+def test_appliance_cheap_windows_merge_eligible_prices_and_respect_overrides():
+    a, b, c, d, e = (BASE + timedelta(minutes=i * 30) for i in range(5))
+    supplier = forecaster.parse_rates({"attributes": {"rates": [
+        rate(a, b, .07), rate(b, c, .06), rate(c, d, .30), rate(d, e, .07),
+    ]}})
+    override = {"start": d.isoformat(), "end": e.isoformat(), "rate_p": 15}
+    assert forecaster.confirmed_import_windows(supplier, [override], a, e, cheap_rate=7) == [
+        {"start": a.isoformat(), "end": c.isoformat(), "rate_p": pytest.approx(7)},
+    ]
+    assert forecaster.confirmed_import_windows(supplier, [], a, e) == []
 
 
 def test_edf_auto_discovery_requires_one_account(monkeypatch):

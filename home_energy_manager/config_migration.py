@@ -305,6 +305,10 @@ def build_canonical(raw: dict[str, Any], diagnostics: MigrationDiagnostics) -> d
         "ev_smart_charging_enabled",
         "ev_smart_charging_dispatch_entity",
         "ev_smart_charging_active_entity",
+        "dhw_mode_entity",
+        "dhw_tank_temperature_entity",
+        "dhw_target_temperature_entity",
+        "dhw_schedule_prefix",
     }
     for key, value in controller.items():
         if key not in plumbing:
@@ -460,6 +464,10 @@ def apply_canonical(runtime: dict[str, Any], canonical: dict[str, Any]) -> None:
     ctl["ev_smart_charging_enabled"] = bool(ev.get("smart_charging_enabled", True))
     ctl["ev_smart_charging_dispatch_entity"] = ev.get("smart_charging_dispatch", "")
     ctl["ev_smart_charging_active_entity"] = ev.get("smart_charging_active", "")
+    ctl["dhw_mode_entity"] = dhw.get("mode", "")
+    ctl["dhw_tank_temperature_entity"] = dhw.get("tank_temperature", "")
+    ctl["dhw_target_temperature_entity"] = dhw.get("target_temperature", "")
+    ctl["dhw_schedule_prefix"] = dhw.get("schedule_prefix", "")
 
 
 def migrate_runtime_options(raw_options: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any], MigrationDiagnostics]:
