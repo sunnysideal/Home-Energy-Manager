@@ -854,6 +854,11 @@ def apply_manual_import_overrides(rates: list[dict[str, Any]], windows: list[dic
 
 def confirmed_zero_import_windows(supplier_rates, overrides, now, horizon_end, regular_blocks=()):
     """Publish exact effective zero-price intervals, never projected tariff rates."""
+    return confirmed_import_windows(supplier_rates, overrides, now, horizon_end, regular_blocks)
+
+
+def confirmed_import_windows(supplier_rates, overrides, now, horizon_end, excluded=(), *, cheap_rate=None):
+    """Group consecutive confirmed effective prices at or below the regular cheap rate."""
     start, end = (at.astimezone(timezone.utc) for at in (now, horizon_end))
     supplier = [
         {**row, "start": row["start"].astimezone(timezone.utc),
@@ -881,15 +886,22 @@ def confirmed_zero_import_windows(supplier_rates, overrides, now, horizon_end, r
     for a, b in zip(boundaries, boundaries[1:]):
         prices = {row["rate_p"] for row in effective
                   if row["start"].astimezone(timezone.utc) <= a < row["end"].astimezone(timezone.utc)}
-        if prices != {0.0}:
+        if cheap_rate is None:
+            eligible = prices == {0.0}
+        else:
+            # Supplier unit conversion can produce e.g. 7.000000000000001 p.
+            eligible = len(prices) == 1 and next(iter(prices)) <= cheap_rate + 1e-9
+        if not eligible:
             continue
+        price = next(iter(prices))
         if windows and windows[-1]["end"] == a:
             windows[-1]["end"] = b
+            windows[-1]["rate_p"] = max(windows[-1]["rate_p"], price)
         else:
-            windows.append({"start": a, "end": b, "rate_p": 0.0})
-    for x, y in regular_blocks:
+            windows.append({"start": a, "end": b, "rate_p": price})
+    for x, y in excluded:
         x, y = x.astimezone(timezone.utc), y.astimezone(timezone.utc)
-        windows = [{"start": a, "end": b, "rate_p": 0.0} for row in windows
+        windows = [{**row, "start": a, "end": b} for row in windows
                    for a, b in ((row["start"], min(row["end"], x)),
                                 (max(row["start"], y), row["end"])) if a < b]
     return [{**row, "start": row["start"].isoformat(), "end": row["end"].isoformat()}
@@ -1989,6 +2001,10 @@ def make_forecast(client: HAClient, store: Store, cfg: Config, now: datetime) ->
     appliance_zero_import_windows = confirmed_zero_import_windows(
         published_import_rates, confirmed_overrides, now, horizon_end
     ) if overrides_read else []
+    appliance_cheap_import_windows = confirmed_import_windows(
+        published_import_rates, confirmed_overrides, now, horizon_end,
+        cheap_rate=selected_offpeak[2] if selected_offpeak else None,
+    ) if overrides_read else []
     edf_charge_windows = confirmed_zero_import_windows(
         [], edf_overrides, now, horizon_end, recurring_windows + protected_regular
     )
@@ -2291,6 +2307,7 @@ def make_forecast(client: HAClient, store: Store, cfg: Config, now: datetime) ->
         "confirmed_dated_zero_import_windows": dated_charge_windows,
         "confirmed_zero_import_windows": zero_import_windows,
         "confirmed_appliance_zero_import_windows": appliance_zero_import_windows,
+        "confirmed_appliance_cheap_import_windows": appliance_cheap_import_windows,
         "battery_efficiency": {"charge": charge_eff, "discharge": discharge_eff},
         "projected_free_charge_windows": [
             {"start": a.isoformat(), "end": b.isoformat()} for a, b in free_charge_windows
@@ -2493,6 +2510,7 @@ def restore_last_forecast(client: HAClient, now: datetime) -> tuple[str | None, 
         # A saved forecast cannot confirm that EDF events still exist or grant
         # permission to run an appliance. Wait for a live calculation.
         payload["attributes"].pop("confirmed_appliance_zero_import_windows", None)
+        payload["attributes"].pop("confirmed_appliance_cheap_import_windows", None)
         payload["attributes"].pop("confirmed_dated_zero_import_windows", None)
         if payload["attributes"].get("edf_power_perks_windows"):
             payload["attributes"]["confirmed_zero_import_windows"] = []

@@ -1,5 +1,9 @@
 # Release notes
 
+## 0.1.154
+
+- Added optional immersion top-ups for any scheduled EcoNext hot-water slot during confirmed cheap electricity. Each slot gives the heat pump a 30-minute head start. The immersion uses the EcoNext cylinder temperature and live target, and stops five minutes before cheap electricity ends at the latest.
+
 ## 0.1.153
 
 - Automatically detect EDF Power Perks periods and apply 0 p/kWh to import forecasts. Confirmed events also feed battery and immersion planning under the existing free-period rules, while the regular off-peak schedule still comes from the supplier tariff.

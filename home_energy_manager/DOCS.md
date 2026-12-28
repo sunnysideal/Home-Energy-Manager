@@ -480,9 +480,17 @@ Free charging will not replace an independently owned charging session that is a
 
 In the add-on's **Configuration → Energy strategy**, set **Immersion heater switch** (`immersion_heater_switch_entity`) to the Home Assistant entity that controls the heater, for example `switch.immersion_heater`. Leave it blank to disable this feature. It works in `minimise_export`, `maximise_export` and `export_generated`.
 
-The add-on takes control of that switch. It runs the heater only during confirmed 0 p/kWh import periods from the supplier tariff, EDF Power Perks, or the free-period editor, even during a regular off-peak window. It also checks the switch on startup and switches it off when the period ends, is removed, or tariff data is no longer reliable. Use a switch that reports the relay's actual state, and avoid other automations that also control it.
+By default, the add-on runs the heater only during confirmed 0 p/kWh import periods from the supplier tariff, EDF Power Perks, or the free-period editor, even during a regular off-peak window. It also checks the switch on startup and switches it off when the period ends, is removed, or tariff data is no longer reliable. Use a switch that reports the relay's actual state, and disable any other automations that control it before handing it over to the add-on.
 
 After every switch-off command, the add-on reads the switch state back. If it cannot confirm `off`, it keeps trying and raises a persistent notification in Home Assistant. The notification is cleared once `off` is confirmed. If you see the notification, check the heater directly. The add-on cannot confirm that power draw stopped from switch state alone, or switch the heater off while Home Assistant is unreachable. Turn the heater off before removing or changing the configured switch.
+
+### Scheduled EcoNext DHW immersion top-ups
+
+To use the switch for scheduled hot-water top-ups, enable **Scheduled DHW immersion top-up** (`energy_strategy.immersion_dhw_top_up_enabled`). This replaces free-period-only operation for that switch. In the **DHW** section, use the EcoNext schedule mode and weekly schedule entities, the EcoNext cylinder sensor for `tank_temperature` (°C), and the EcoNext `target_temperature` number entity (°C).
+
+The heat pump gets a 30-minute head start on each scheduled run. Consecutive enabled half-hours count as one run. If confirmed cheap electricity covers the 30-minute mark and the cylinder is below the live target, the immersion can start in the following half-hour. The immersion stops at the temperature target or five minutes before cheap electricity ends, whichever comes first. A later scheduled run gets its own check, including during the day. The immersion also switches off if the schedule is disabled or the required data becomes unavailable.
+
+Cheap electricity means a confirmed effective import price at or below the regular off-peak rate, including confirmed free periods. If the regular off-peak rate cannot be verified, only confirmed 0 p/kWh periods qualify. Forecast-only prices and planned EV dispatches do not qualify.
 
 ### Current effective import price
 

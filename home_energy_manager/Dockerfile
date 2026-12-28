@@ -57,6 +57,7 @@ COPY components/controller/controller_discovery.py /app/runtime/controller/contr
 COPY components/controller/controller_minimise_offpeak.py /app/runtime/controller/controller_minimise_offpeak.py
 COPY components/controller/controller_free_electricity.py /app/runtime/controller/controller_free_electricity.py
 COPY components/controller/controller_immersion_heater.py /app/runtime/controller/controller_immersion_heater.py
+COPY components/controller/controller_dhw_top_up.py /app/runtime/controller/controller_dhw_top_up.py
 COPY components/controller/controller_export_generated.py /app/runtime/controller/controller_export_generated.py
 COPY components/controller/controller_power_down.py /app/runtime/controller/controller_power_down.py
 COPY components/controller/controller_battery.py /app/runtime/controller/controller_battery.py

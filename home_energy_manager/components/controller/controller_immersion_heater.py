@@ -1,9 +1,10 @@
-"""Run a dedicated Home Assistant immersion switch during confirmed free import."""
+"""Run a dedicated Home Assistant immersion switch with verified switch-off."""
 
 import asyncio
 import logging
 from datetime import datetime, timedelta, timezone
 
+from controller_dhw_top_up import CUTOFF_MARGIN, DhwTopUp
 from controller_free_electricity import merge_zero_import_windows
 from controller_utils import parse_dt
 
@@ -15,26 +16,43 @@ OFF_SETTLE_SECONDS = 0.75
 
 def tariff_deadlines(forecast, now, stale_after, future_tolerance):
     """Return the end of permission to run and the next tariff boundary, if known."""
+    _, end, boundary = tariff_permission(forecast, now, stale_after, future_tolerance)
+    return end, boundary
+
+
+def tariff_permission(forecast, now, stale_after, future_tolerance, *, top_up=False):
     if not isinstance(forecast, dict) or forecast.get('state') in (None, 'unavailable', 'unknown'):
-        return None, None
+        return None, None, None
     attrs = forecast.get('attributes')
     if not isinstance(attrs, dict):
-        return None, None
+        return None, None, None
     generated = parse_dt(attrs.get('forecast_generated_at'))
     if generated is None or generated.utcoffset() is None:
-        return None, None
+        return None, None, None
     expires = generated + stale_after
     if generated > now + future_tolerance or expires <= now:
-        return None, None
+        return None, None, None
 
-    for window in merge_zero_import_windows(attrs.get('confirmed_appliance_zero_import_windows')):
+    if top_up:
+        raw = attrs.get('confirmed_appliance_cheap_import_windows')
+        # The Forecaster has already qualified these intervals by effective price.
+        # Reuse the dated-window validator and merger without checking price again.
+        windows = merge_zero_import_windows([
+            {**row, 'rate_p': 0} if isinstance(row, dict) else row for row in raw
+        ] if isinstance(raw, list) else None)
+    else:
+        windows = merge_zero_import_windows(attrs.get('confirmed_appliance_zero_import_windows'))
+    for window in windows:
         start, end = window['start'], window['end']
+        if top_up:
+            end -= CUTOFF_MARGIN
+        if end <= now or end <= start:
+            continue
         if start > now:
-            return None, min(start, expires)
-        if end > now:
-            permitted_until = min(end, expires)
-            return permitted_until, permitted_until
-    return None, None
+            return None, None, min(start, expires)
+        permitted_until = min(end, expires)
+        return start, permitted_until, permitted_until
+    return None, None, None
 
 
 class ImmersionHeater:
@@ -48,6 +66,8 @@ class ImmersionHeater:
         self.notification_posted = None
         self.off_pending = False
         self.permitted_until = None
+        self.top_up = (DhwTopUp(config, self._entity_state)
+                       if config.get('immersion_dhw_top_up_enabled') is True else None)
 
     def now(self):
         return datetime.now(timezone.utc)
@@ -65,9 +85,12 @@ class ImmersionHeater:
             LOG.debug('Immersion heater %s: Home Assistant request failed: %r', self.entity, exc)
             return None
 
-    async def _switch_state(self, deadline=None):
-        state = await self._request(self.ha.state, self.entity, deadline=deadline)
+    async def _entity_state(self, entity, deadline=None):
+        state = await self._request(self.ha.state, entity, deadline=deadline)
         return state.get('state') if isinstance(state, dict) else None
+
+    async def _switch_state(self, deadline=None):
+        return await self._entity_state(self.entity, deadline)
 
     async def _notify(self, service, **data):
         async def send():
@@ -111,14 +134,22 @@ class ImmersionHeater:
         if self.off_pending or (self.permitted_until and now >= self.permitted_until):
             # Honour the last accepted end even if the tariff read is slow.
             self.permitted_until = None
+            if self.top_up:
+                self.top_up.slot = None
             await self._off()
             return None
 
         previous_end = self.permitted_until
         forecast = await self._request(self.ha.state, self.forecast_entity, deadline=previous_end)
-        self.permitted_until, next_boundary = tariff_deadlines(
+        cheap_start, self.permitted_until, next_boundary = tariff_permission(
             forecast, self.now(), self.stale_after, self.future_tolerance,
+            top_up=self.top_up is not None,
         )
+        if self.top_up:
+            if self.permitted_until is None:
+                self.top_up.slot = None
+            elif not await self.top_up.allowed(self.now(), cheap_start, self.permitted_until):
+                self.permitted_until = None
         if self.permitted_until is None and previous_end is not None:
             await self._off()
             return next_boundary

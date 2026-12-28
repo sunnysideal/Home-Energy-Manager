@@ -1,5 +1,5 @@
 name: Home Energy Manager
-version: 0.1.153
+version: 0.1.154
 slug: home_energy_manager
 description: ASHP forecasting, whole-home energy forecasting, Axle event integration and battery control in one add-on, with components kept strictly separate.
 arch: [aarch64, amd64]
@@ -21,6 +21,7 @@ options:
   energy_strategy:
     operation_mode: forecast_only
     immersion_heater_switch_entity: ''
+    immersion_dhw_top_up_enabled: false
     safety_buffer_soc: 20
     axle_entity: sensor.home_energy_manager_axle
     axle_discharge_efficiency: 0.95
@@ -185,6 +186,7 @@ schema:
   energy_strategy:
     operation_mode: list(maximise_export|minimise_export|export_generated|forecast_only|axle_only)
     immersion_heater_switch_entity: str?
+    immersion_dhw_top_up_enabled: bool?
     safety_buffer_soc: int(1,99)
     axle_entity: str
     axle_discharge_efficiency: float(0.5,1.0)
