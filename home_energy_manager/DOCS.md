@@ -498,6 +498,8 @@ Under **Configuration → Domestic hot water**, set **Immersion energy total** (
 
 The Home Forecaster rebuilds the household baseline without immersion and also excludes immersion from its recent-load correction. `sensor.home_energy_forecast` shows `immersion_kwh` separately from ASHP `dhw_kwh` in the half-hour forecast and daily summaries. The daily summaries also show ordinary household consumption as `baseline_kwh`. Measured immersion remains part of measured total house load and grid consumption.
 
+If the meter’s state history is missing, HEMS tries completed five-minute Recorder energy statistics. If it still cannot separate immersion for a period, it forecasts that period from household history that includes immersion and leaves the separate estimates unavailable. It does not add the same load again as a separate top-up.
+
 With **Scheduled DHW immersion top-up** enabled, HEMS learns how much energy those top-ups use at each point in a confirmed cheap window, including eligible windows where the immersion did not run. It needs at least three metered examples for each part of a window. Estimates are included in total forecast load, battery SOC, grid import and cost; unlearned portions show `null` and contribute no estimate. Look at `immersion_forecast_status` for the learning state. Immersion energy is still measured and kept out of the baseline when scheduled top-up is disabled.
 
 ### Current effective import price

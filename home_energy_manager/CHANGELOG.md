@@ -1,5 +1,9 @@
 # Release notes
 
+## 0.1.156
+
+- Fixed whole-home forecasts stopping when immersion-meter state history was unavailable. HEMS now tries five-minute Recorder statistics and falls back to forecast load that includes immersion when it cannot separate the two.
+
 ## 0.1.155
 
 - Added optional immersion energy metering. Measured immersion use is excluded from the everyday household baseline and reported separately. Scheduled top-ups are learned from metered history and included in load, battery, grid and cost forecasts.

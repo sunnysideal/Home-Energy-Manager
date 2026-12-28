@@ -1,12 +1,14 @@
 """Metered immersion load and the estimated load of scheduled top-ups."""
 
 from bisect import bisect_right
+import asyncio
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import math
 from statistics import mean
 
 HALF_HOUR = timedelta(minutes=30)
+STAT_PERIOD = timedelta(minutes=5)
 SCHEDULE_ENTITY = "sensor.home_energy_manager_dhw_top_up"
 MIN_SAMPLES = 3
 
@@ -38,7 +40,7 @@ class ImmersionMeter:
     def from_entity(cls, client, entity):
         state = client.state_optional(entity) or {}
         attrs = state.get("attributes") or {}
-        scale = {"Wh": 0.001, "kWh": 1.0}.get(attrs.get("unit_of_measurement"))
+        scale = {"wh": 0.001, "kwh": 1.0}.get(str(attrs.get("unit_of_measurement", "")).lower())
         return cls(entity, scale if attrs.get("state_class") in ("total", "total_increasing") else None)
 
     def series(self, history):
@@ -62,6 +64,57 @@ class ImmersionMeter:
             return (segment[-1] - segment[0]) * self.kwh_per_unit
 
         return energy
+
+    def history_energy(self, client, history, start, end):
+        """Prefer state history; fill missing intervals from complete Recorder bins."""
+        raw = self.series(history)
+        stats = None
+
+        def energy(a, b):
+            nonlocal stats
+            measured = raw(a, b)
+            if measured is not None or self.kwh_per_unit is None:
+                return measured
+            if stats is None:
+                stats = client.immersion_statistics(self.entity, start, end)
+            a, b = a.astimezone(timezone.utc), b.astimezone(timezone.utc)
+            if a.minute % 5 or a.second or a.microsecond or (b - a) % STAT_PERIOD or b <= a:
+                return None
+            values = [stats.get(a + i * STAT_PERIOD) for i in range((b - a) // STAT_PERIOD)]
+            return sum(values) if None not in values else None
+
+        return energy
+
+
+def recorder_energy_statistics(token, entity, start, end):
+    """Get completed five-minute changes in kWh from Home Assistant."""
+    import aiohttp
+
+    async def read():
+        async with asyncio.timeout(8), aiohttp.ClientSession() as session:
+            async with session.ws_connect("ws://supervisor/core/websocket") as ws:
+                greeting = await ws.receive_json()
+                if greeting.get("type") == "auth_required":
+                    await ws.send_json({"type": "auth", "access_token": token})
+                    greeting = await ws.receive_json()
+                if greeting.get("type") != "auth_ok":
+                    raise ValueError("Recorder WebSocket authentication failed")
+                await ws.send_json({
+                    "id": 1, "type": "recorder/statistics_during_period",
+                    "statistic_ids": [entity], "start_time": start.isoformat(), "end_time": end.isoformat(),
+                    "period": "5minute", "types": ["change"], "units": {"energy": "kWh"},
+                })
+                reply = await ws.receive_json()
+                if reply.get("id") != 1 or not reply.get("success"):
+                    raise ValueError("Recorder statistics request failed")
+                rows = reply["result"].get(entity, [])
+                return {datetime.fromtimestamp(row["start"] / 1000, timezone.utc): reading(row.get("change"))
+                        for row in rows}
+
+    try:
+        return asyncio.run(read())
+    except (aiohttp.ClientError, OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+        raise RuntimeError(f"Immersion Recorder statistics unavailable: {exc or type(exc).__name__}") from exc
 
 
 def schedule_windows(state, cheap_windows, now):

@@ -25,12 +25,17 @@ class Client:
             "unit_of_measurement": "Wh", "state_class": "total_increasing",
         }}}
         self.history_rows = {}
+        self.statistics = {}
 
     def state_optional(self, entity):
         return self.states.get(entity)
 
     def history(self, entities, start, end, timeout):
         return {e: self.history_rows.get(e, []) for e in entities}
+
+    def immersion_statistics(self, entity, start, end):
+        assert entity == METER
+        return self.statistics
 
 
 def test_meter_does_not_invent_energy_or_zeros_across_bad_readings():
@@ -76,6 +81,33 @@ def test_immersion_is_measured_but_excluded_from_household_baseline(monkeypatch,
     assert actual["load_kwh"] == 3
     assert actual["immersion_kwh"] == 1.5
     assert actual["baseline_kwh"] == 1.5
+
+
+def test_missing_immersion_states_fall_back_to_recorder_then_gross_load(monkeypatch, tmp_path):
+    monkeypatch.syspath_prepend(str(Path(home.__file__).parent))
+    runtime, *_ = migrate_runtime_options({
+        "dhw": {"immersion_energy_total": METER},
+        "inverter": {"house_load_energy_total_kwh": LOAD},
+    })
+    cfg = home.Config(runtime["home_forecaster"])
+    store = home.Store(tmp_path / "model.sqlite")
+    client = Client()
+    day = START.date()
+    tz = ZoneInfo("Europe/London")
+    client.history_rows[LOAD] = rows((START, 100), (START + HALF, 102), (START + 2 * HALF, 105))
+    client.statistics = {START + timedelta(minutes=5 * i): 0.25 for i in range(6)}
+
+    home.model_day(client, store, cfg, day, tz)
+    assert home.baseline_for(store, cfg, START, 0.1) == pytest.approx(0.5)
+    assert store.fallback(day, f"immersion:{METER}", "04:00") == 1.5
+    assert not store.baseline_samples("04:30")
+    assert home.baseline_for(store, cfg, START + HALF, 0.1, gross=True) == pytest.approx(3.0)
+    assert store.fallback(day, f"immersion:{METER}", "04:30") is None
+
+    client.statistics.clear()
+    home.model_day(client, store, cfg, day, tz)
+    assert store.count_days("baseline_slots") == 0
+    assert home.baseline_for(store, cfg, START, 0.1, gross=True) == pytest.approx(2.0)
 
 
 def test_forecast_learns_zero_runs_and_honours_the_exact_tariff_cutoff(tmp_path):
