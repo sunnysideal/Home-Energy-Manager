@@ -146,21 +146,26 @@ class ImmersionHeater:
             forecast, self.now(), self.stale_after, self.future_tolerance,
             top_up=self.top_up is not None,
         )
+        state = None
+        if self.permitted_until is not None or previous_end is None:
+            state = await self._switch_state(deadline=self.permitted_until)
         if self.top_up:
             if self.permitted_until is None:
                 self.top_up.slot = None
-            elif not await self.top_up.allowed(self.now(), cheap_start, self.permitted_until):
+            elif not await self.top_up.allowed(self.now(), cheap_start, self.permitted_until, relay_on=state == 'on'):
                 self.permitted_until = None
         if self.permitted_until is None and previous_end is not None:
             await self._off()
             return next_boundary
 
-        state = await self._switch_state(deadline=self.permitted_until)
         now = self.now()
         if self.permitted_until and now < self.permitted_until and state in ('on', 'off'):
+            start_deadline = self.permitted_until
+            if self.top_up:
+                start_deadline = min(start_deadline, self.top_up.slot + 2 * SLOT)
             if (state == 'off' and not stop.is_set()
-                    and (self.permitted_until - now).total_seconds() > REQUEST_SECONDS):
-                await self._request(self.ha.write, self.entity, 'on', deadline=self.permitted_until)
+                    and (start_deadline - now).total_seconds() > REQUEST_SECONDS):
+                await self._request(self.ha.write, self.entity, 'on', deadline=start_deadline)
             return next_boundary
 
         self.permitted_until = None

@@ -36,7 +36,7 @@ class DhwTopUp:
         self.completed_slot = None
 
     async def scheduled_checks(self, now):
-        """Date each scheduled start in real time without consulting the tariff."""
+        """Date each eligible check without consulting the tariff."""
         if not all((self.mode, self.temperature, self.target, self.schedule_prefix)):
             return None
         day = now.astimezone(self.tz).date()
@@ -54,31 +54,35 @@ class DhwTopUp:
         enabled = [self._enabled(states[entity], bit) for entity, bit in bits]
         if None in enabled:
             return None
-        return [(start + (i + 1) * SLOT).isoformat() for i, (before, after) in
-                enumerate(zip(enabled, enabled[1:]), 1) if before is False and after is True]
+        return [(start + (i + 1) * SLOT).isoformat() for i, (before, first, second) in
+                enumerate(zip(enabled, enabled[1:], enabled[2:]), 1) if not before and first and second]
 
-    async def allowed(self, now, cheap_start, deadline):
+    async def allowed(self, now, cheap_start, deadline, *, relay_on):
         if not all((self.mode, self.temperature, self.target, self.schedule_prefix)):
             return False
         local = now.astimezone(self.tz)
         boundary = now - timedelta(minutes=local.minute % 30, seconds=local.second,
                                    microseconds=local.microsecond)
-        # Inspect the slot 30 minutes ago, including a one-block schedule that
-        # ends just as the immersion becomes eligible. Retain a running top-up
-        # past the ASHP slot end while the cylinder still needs heat.
-        slot = self.slot if self.slot is not None else boundary - SLOT
+        # Admission needs two consecutive scheduled blocks. An already running
+        # top-up can finish past the end of those blocks.
+        running = relay_on and self.slot is not None
+        slot = self.slot if running else boundary - SLOT
         if slot == self.completed_slot or slot + SLOT < cheap_start:
             self.slot = None
             return False
         start_entity, start_bit = schedule_bit(self.schedule_prefix, slot.astimezone(self.tz))
         prior_entity, prior_bit = schedule_bit(self.schedule_prefix, (slot - SLOT).astimezone(self.tz))
+        next_entity, next_bit = schedule_bit(self.schedule_prefix, (slot + SLOT).astimezone(self.tz))
         entities = dict.fromkeys((self.mode, start_entity, prior_entity, self.temperature, self.target))
+        if not running:
+            entities[next_entity] = None
         states = dict(zip(entities, await asyncio.gather(*(
             self.read_state(entity, deadline=deadline) for entity in entities
         ))))
         if (str(states[self.mode]).lower() != 'schedule'
                 or self._enabled(states[start_entity], start_bit) is not True
-                or self._enabled(states[prior_entity], prior_bit) is not False):
+                or self._enabled(states[prior_entity], prior_bit) is not False
+                or (not running and self._enabled(states[next_entity], next_bit) is not True)):
             self.slot = None
             return False
         temperature, target = number(states[self.temperature]), number(states[self.target])

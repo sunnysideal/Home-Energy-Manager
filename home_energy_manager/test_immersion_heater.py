@@ -182,7 +182,7 @@ def test_each_cheap_dhw_slot_gets_a_top_up_using_the_live_target():
             temp: '51',
             target: '52',
             prefix + 'sunday_pm': str(1 << 23),
-            prefix + 'monday_am': str((1 << 0) | (1 << 3)),
+            prefix + 'monday_am': str((1 << 0) | (1 << 3) | (1 << 4)),
         }
         stop = asyncio.Event()
 
@@ -202,12 +202,41 @@ def test_each_cheap_dhw_slot_gets_a_top_up_using_the_live_target():
         await check(midnight + timedelta(seconds=10), 'off')
         # The second contiguous block at midnight is not a new slot.
         await check(midnight + timedelta(minutes=30), 'off')
-        # A single-block slot is eligible when its 30-minute head start has elapsed.
+        # The second run is still scheduled when it qualifies, then can finish
+        # the top-up even after the scheduled run ends.
         await check(midnight + timedelta(hours=2), 'on')
         for minutes in (10, 20, 30, 40, 50):
             await check(midnight + timedelta(hours=2, minutes=minutes), 'on')
         await check(end - timedelta(minutes=5, seconds=1), 'on')
         await check(end - timedelta(minutes=5), 'off')
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('delay', [timedelta(), timedelta(minutes=25)])
+def test_cold_tank_does_not_start_immersion_after_a_single_block_dhw_run(delay):
+    async def run():
+        runtime, *_ = migrate_runtime_options({'energy_strategy': {'immersion_dhw_top_up_enabled': True}})
+        config = runtime['controller']
+        ha = HomeAssistant()
+        heater = ImmersionHeater(ha, SWITCH, FORECAST, config)
+        slot_end = START
+        prefix = config['dhw_schedule_prefix']
+        ha.states = {
+            config['dhw_mode_entity']: 'Schedule',
+            config['dhw_tank_temperature_entity']: '30',
+            config['dhw_target_temperature_entity']: '55',
+            prefix + 'sunday_pm': str(1 << 22),
+        }
+        now = slot_end + delay
+        ha.forecast = forecast(generated=now)
+        ha.forecast['attributes'][CHEAP_WINDOWS] = [
+            window(slot_end - timedelta(minutes=30), now + timedelta(hours=2), rate=7),
+        ]
+        heater.now = lambda: now
+        await heater.reconcile(asyncio.Event())
+        assert ha.switch == 'off'
+        assert ('write', 'on') not in ha.actions
 
     asyncio.run(run())
 
@@ -229,7 +258,7 @@ def test_missing_econext_data_switches_off_an_active_top_up(missing):
             config['dhw_mode_entity']: 'Schedule',
             config['dhw_tank_temperature_entity']: '50',
             config['dhw_target_temperature_entity']: '52',
-            schedule: str(1 << bit),
+            schedule: str((1 << bit) | (1 << (bit + 1))),
         }
         ha.forecast['attributes'][CHEAP_WINDOWS] = [window(rate=7)]
         heater.now = lambda: START
@@ -245,21 +274,21 @@ def test_missing_econext_data_switches_off_an_active_top_up(missing):
     asyncio.run(run())
 
 
-def test_dhw_top_up_waits_30_elapsed_minutes_across_the_autumn_clock_change():
+def test_dhw_top_up_waits_30_elapsed_minutes_across_the_spring_clock_change():
     async def run():
         runtime, *_ = migrate_runtime_options({'energy_strategy': {
             'immersion_dhw_top_up_enabled': True,
         }})
         config = runtime['controller']
-        slot = datetime(2026, 10, 25, 0, 30, tzinfo=timezone.utc)  # 01:30 BST
-        check_at = slot + timedelta(minutes=30)  # 01:00 GMT
+        slot = datetime(2027, 3, 28, 0, 30, tzinfo=timezone.utc)  # 00:30 GMT
+        check_at = slot + timedelta(minutes=30)  # 02:00 BST
         schedule = config['dhw_schedule_prefix'] + 'sunday_am'
         ha = HomeAssistant()
         ha.states = {
             config['dhw_mode_entity']: 'Schedule',
             config['dhw_tank_temperature_entity']: '50',
             config['dhw_target_temperature_entity']: '52',
-            schedule: str(1 << 3),
+            schedule: str((1 << 1) | (1 << 4)),
         }
         heater = ImmersionHeater(ha, SWITCH, FORECAST, config)
         stop = asyncio.Event()
@@ -293,7 +322,7 @@ def test_schedule_for_forecaster_dates_each_check_once():
             config['dhw_tank_temperature_entity']: '50',
             config['dhw_target_temperature_entity']: '52',
             prefix + 'sunday_pm': str(1 << 23),
-            prefix + 'monday_am': str((1 << 0) | (1 << 3)),
+            prefix + 'monday_am': str((1 << 0) | (1 << 3) | (1 << 4) | (1 << 6)),
         })
         assert await heater.top_up.scheduled_checks(START + timedelta(hours=1)) == [
             '2026-12-28T00:00:00+00:00',
