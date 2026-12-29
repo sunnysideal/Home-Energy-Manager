@@ -164,6 +164,77 @@ def test_shutdown_verifies_switch_off():
     asyncio.run(run())
 
 
+@pytest.mark.parametrize('start', [START, START.replace(hour=12)])
+def test_free_electricity_overrides_schedule_and_keeps_the_exact_tariff_end(start):
+    async def run():
+        runtime, *_ = migrate_runtime_options({'energy_strategy': {'immersion_dhw_top_up_enabled': True}})
+        config = runtime['controller']
+        ha = HomeAssistant()
+        ha.states = {
+            config['dhw_mode_entity']: 'off',
+            config['dhw_tank_temperature_entity']: '55',
+            config['dhw_target_temperature_entity']: '55',
+        }
+        heater = ImmersionHeater(ha, SWITCH, FORECAST, config)
+        stop = asyncio.Event()
+        end = start + timedelta(minutes=10)
+        ha.forecast = forecast(window(start, end), generated=start)
+        ha.forecast['attributes'][CHEAP_WINDOWS] = [window(start, end)]
+        now = start
+        heater.now = lambda: now
+        await heater.reconcile(stop)
+        assert ha.switch == 'on'
+        assert heater.top_up.slot is None
+        now = end - timedelta(minutes=1)
+        await heater.reconcile(stop)
+        assert ha.switch == 'on'  # No five-minute margin for free heating.
+        now = end
+        await heater.reconcile(stop)
+        assert ha.switch == 'off'
+        off = ha.actions.index(('write', 'off'))
+        assert ha.actions[off + 1] == ('read', 'off')
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('still_eligible', [True, False])
+def test_free_heating_handoff_requires_independent_paid_permission(still_eligible):
+    async def run():
+        runtime, *_ = migrate_runtime_options({'energy_strategy': {'immersion_dhw_top_up_enabled': True}})
+        config = runtime['controller']
+        ha = HomeAssistant()
+        prefix = config['dhw_schedule_prefix']
+        ha.states = {
+            config['dhw_mode_entity']: 'schedule',
+            config['dhw_tank_temperature_entity']: '30',
+            config['dhw_target_temperature_entity']: '55',
+            prefix + 'sunday_pm': str(1 << 23),
+            prefix + 'monday_am': '1',
+        }
+        heater = ImmersionHeater(ha, SWITCH, FORECAST, config)
+        stop = asyncio.Event()
+        midnight = START + timedelta(minutes=30)
+        free_end = midnight if still_eligible else midnight + timedelta(minutes=30)
+        now = free_end - timedelta(minutes=5)
+        heater.now = lambda: now
+        ha.forecast = forecast(window(START, free_end), generated=now)
+        ha.forecast['attributes'][CHEAP_WINDOWS] = [window(START, midnight + timedelta(hours=2), rate=7)]
+        await heater.reconcile(stop)
+        assert ha.switch == 'on'
+        assert heater.top_up.slot is None
+        now = free_end
+        await heater.reconcile(stop)
+        if still_eligible:
+            assert ha.switch == 'on'
+            assert heater.top_up.slot == START
+            assert ('write', 'off') not in ha.actions
+        else:
+            assert ha.switch == 'off'
+            assert ('write', 'off') in ha.actions
+
+    asyncio.run(run())
+
+
 def test_each_cheap_dhw_slot_gets_a_top_up_using_the_live_target():
     async def run():
         runtime, *_ = migrate_runtime_options({'energy_strategy': {
@@ -260,6 +331,7 @@ def test_missing_econext_data_switches_off_an_active_top_up(missing):
             config['dhw_target_temperature_entity']: '52',
             schedule: str((1 << bit) | (1 << (bit + 1))),
         }
+        ha.forecast = forecast()
         ha.forecast['attributes'][CHEAP_WINDOWS] = [window(rate=7)]
         heater.now = lambda: START
         stop = asyncio.Event()

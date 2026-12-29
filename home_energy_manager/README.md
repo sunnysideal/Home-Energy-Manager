@@ -88,7 +88,7 @@ The **Calibration enabled** setting controls automatic periodic battery calibrat
 - **EV Smart Charging**: supplies confirmed/planned charging information and optional EV energy measurement. Disable Smart Charging handling if you do not use it.
 - **Axle VPP**: reads event information from the Home Assistant Axle integration and can prepare/control the battery for qualifying export events. Set `axle.enabled` to `false` if you do not use Axle.
 - **Power Down**: supplier event handling controlled by `energy_strategy.power_down_enabled`. Disable it when no matching event/baseline entities are configured.
-- **Immersion heater**: run a dedicated switch during confirmed free electricity periods or top up scheduled EcoNext hot water during cheap periods. An optional energy meter keeps immersion use separate from everyday household load. See [immersion setup](DOCS.md#automatic-immersion-heating-during-free-periods).
+- **Immersion heater**: run a dedicated switch throughout confirmed free electricity periods, with optional scheduled EcoNext top-ups during paid cheap periods. An optional energy meter keeps immersion use separate from everyday household load. See [immersion setup](DOCS.md#automatic-immersion-heating-during-free-periods).
 - **MQTT**: used for Home Assistant discovery/presentation when a broker is available; explicit broker details are normally unnecessary when Home Assistant can provide the MQTT service.
 
 ## Important safety note

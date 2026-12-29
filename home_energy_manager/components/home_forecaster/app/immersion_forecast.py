@@ -143,40 +143,82 @@ def schedule_windows(state, cheap_windows, now):
     return windows
 
 
-def estimate(client, store, meter, enabled, now, intervals, cheap_windows, history_days):
-    """Learn relative half-hour rates from observed eligible windows, including zeros."""
-    if not enabled:
-        return [0.0] * len(intervals), "top_up_disabled"
-    state = client.state_optional(SCHEDULE_ENTITY)
-    windows = schedule_windows(state, cheap_windows, now)
-    if windows is None or meter.kwh_per_unit is None:
-        return [None] * len(intervals), "schedule_or_meter_unavailable"
+def paid_segments(windows, free):
+    """Return paid-only top-ups, with admission limited to the original check window."""
+    for check, (stop, check_window) in windows.items():
+        cursor = check
+        admission_end = check + check_window
+        for a, b in free:
+            if b <= cursor:
+                continue
+            if a >= stop or cursor >= admission_end:
+                break
+            if a > cursor:
+                yield check, cursor, a, admission_end
+            cursor = max(cursor, b)
+        if cursor < min(stop, admission_end):
+            yield check, cursor, stop, admission_end
 
-    observed = [(check.isoformat(), stop.isoformat()) for check, (stop, check_window) in windows.items()
-                if check <= now < min(stop, check + check_window)]
-    recorded, loads = store.immersion_history(meter.entity, now - timedelta(days=history_days), observed)
+
+def learned_rates(recorded, loads, now, *, free=False, excluded=()):
     samples = {}
     for start, stop in recorded.items():
-        step = start
+        step = start.replace(minute=start.minute // 30 * 30, second=0, microsecond=0)
+        if step < start:
+            step += HALF_HOUR
         while step < min(stop, now):
             end = min(stop, step + HALF_HOUR)
             energy = loads.get(step)
-            if energy is not None and end <= now:
-                samples.setdefault(step - start, []).append(energy / (end - step).total_seconds())
+            # Half-hour measurements cannot separate a paid run from adjacent
+            # free heating. Free rates also require a fully covered meter slot.
+            overlaps_other = any(a < step + HALF_HOUR and step < b for a, b in excluded)
+            if energy is not None and end <= now and not overlaps_other and (not free or end - step == HALF_HOUR):
+                offset = (step - start) // HALF_HOUR
+                samples.setdefault(offset, []).append(energy / (end - step).total_seconds())
             step += HALF_HOUR
-    rates = {offset: mean(values) for offset, values in samples.items() if len(values) >= MIN_SAMPLES}
-    completed = utc(state["attributes"].get("completed_check"))
+    return {offset: mean(values) for offset, values in samples.items() if len(values) >= MIN_SAMPLES}
+
+
+def estimate(client, store, meter, enabled, now, intervals, cheap_windows, history_days, *,
+             free_rows=(), free_enabled=False):
+    """Learn energy separately for confirmed free heating and paid top-ups."""
+    if not enabled and not free_enabled:
+        return [0.0] * len(intervals), "top_up_disabled"
+    if meter.kwh_per_unit is None:
+        return [None] * len(intervals), "schedule_or_meter_unavailable"
+
+    cutoff = now - timedelta(days=history_days)
+    free = sorted((utc(row["start"]), utc(row["end"])) for row in free_rows) if free_enabled else []
+    recorded_free, free_rates = {}, {}
+    if free_enabled:
+        observed = [(a.isoformat(), b.isoformat()) for a, b in free if a <= now < b]
+        recorded_free, loads = store.immersion_history(meter.entity, cutoff, observed, free=True)
+        free_rates = learned_rates(recorded_free, loads, now, free=True)
+
+    state = client.state_optional(SCHEDULE_ENTITY) if enabled else None
+    windows = schedule_windows(state, cheap_windows, now) if enabled else {}
+    projections = [(a, b, free_rates) for a, b in free]
+    if windows is not None and enabled:
+        paid = list(paid_segments(windows, free))
+        observed = [(a.isoformat(), b.isoformat()) for _, a, b, admission in paid if a <= now < min(b, admission)]
+        recorded, loads = store.immersion_history(meter.entity, cutoff, observed)
+        rates = learned_rates(recorded, loads, now, excluded=recorded_free.items())
+        completed = utc(state["attributes"].get("completed_check"))
+        projections.extend((a, b, rates) for check, a, b, _ in paid
+                           if check != completed and (a >= now or a in recorded))
 
     estimates = [0.0] * len(intervals)
-    for check, (stop, _) in windows.items():
-        if check == completed or (check < now and check not in recorded):
-            continue
+    for origin, stop, rates in projections:
         for idx, (a, b) in enumerate(intervals):
-            start, end = max(a, check), min(b, stop)
-            if start >= end or estimates[idx] is None:
-                continue
-            offset = ((start - check) // HALF_HOUR) * HALF_HOUR
-            rate = rates.get(offset)
-            estimates[idx] = (None if rate is None else
-                              estimates[idx] + rate * (end - start).total_seconds())
+            start, end = max(a, origin), min(b, stop)
+            while start < end and estimates[idx] is not None:
+                offset = (start - origin) // HALF_HOUR
+                until = min(end, origin + (offset + 1) * HALF_HOUR)
+                rate = rates.get(offset)
+                estimates[idx] = None if rate is None else estimates[idx] + rate * (until - start).total_seconds()
+                start = until
+    if windows is None:
+        # Free heating does not depend on the DHW entity being ready.
+        return [value if any(a <= start and end <= b for a, b in free) else None
+                for value, (start, end) in zip(estimates, intervals)], "schedule_or_meter_unavailable"
     return estimates, "learning" if None in estimates else "ready"

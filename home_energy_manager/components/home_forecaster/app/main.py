@@ -245,15 +245,17 @@ class Store:
         ).fetchall()
         return [float(r["energy_kwh"]) for r in rows]
 
-    def immersion_history(self, entity: str, cutoff: datetime, observed: list[tuple[str, str]]):
+    def immersion_history(self, entity: str, cutoff: datetime, observed: list[tuple[str, str]], *, free=False):
+        # Use separate opportunity histories with the same metered half-hours.
+        history_key = f"free:{entity}" if free else entity
         with self.db:
             self.db.execute("DELETE FROM immersion_opportunities WHERE start < ?", (cutoff.isoformat(),))
             self.db.executemany(
                 "INSERT OR IGNORE INTO immersion_opportunities(meter,start,end) VALUES(?,?,?)",
-                [(entity, start, end) for start, end in observed],
+                [(history_key, start, end) for start, end in observed],
             )
         windows = {datetime.fromisoformat(row["start"]): datetime.fromisoformat(row["end"])
-                   for row in self.db.execute("SELECT start,end FROM immersion_opportunities WHERE meter=?", (entity,))}
+                   for row in self.db.execute("SELECT start,end FROM immersion_opportunities WHERE meter=?", (history_key,))}
         loads = {datetime.fromisoformat(row["start_iso"]): row["energy_kwh"]
                  for row in self.db.execute(
                      "SELECT start_iso,energy_kwh FROM fallback_slots WHERE profile=?", (f"immersion:{entity}",)
@@ -2083,6 +2085,7 @@ def make_forecast(client: HAClient, store: Store, cfg: Config, now: datetime) ->
         immersion_values, immersion_status = estimate(
             client, store, meter, cfg.section("immersion").get("scheduled_top_up"), utc_now,
             intervals, appliance_cheap_import_windows, int(cfg.setting("history_days", 28)),
+            free_rows=appliance_zero_import_windows, free_enabled=cfg.section("immersion").get("free_heating"),
         )
         if immersion_status == "schedule_or_meter_unavailable":
             reasons.append("Immersion forecast unavailable: no current DHW schedule or usable cumulative energy meter")

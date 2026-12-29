@@ -1,5 +1,9 @@
 # Release notes
 
+## 0.1.158
+
+- Confirmed free electricity now takes priority over scheduled DHW top-ups. The immersion relay stays on for the entire free period, day or night. HEMS learns free heating separately from paid top-ups and counts overlapping periods once.
+
 ## 0.1.157
 
 - Scheduled immersion top-ups now start only while the EcoNext DHW run is still scheduled after the 30-minute head start. Single half-hour runs are excluded from control and forecasts. A top-up that has already started can continue to the cylinder target or cheap-rate cutoff.

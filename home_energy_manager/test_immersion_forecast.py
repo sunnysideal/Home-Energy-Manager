@@ -62,6 +62,7 @@ def test_immersion_is_measured_but_excluded_from_household_baseline(monkeypatch,
         },
     })
     assert runtime["controller"]["publish_dhw_top_up_schedule"]
+    assert runtime["home_forecaster"]["immersion"]["free_heating"]
     assert runtime["home_forecaster"]["immersion"]["scheduled_top_up"]
     cfg = home.Config(runtime["home_forecaster"])
     store = home.Store(tmp_path / "model.sqlite")
@@ -143,3 +144,40 @@ def test_forecast_learns_zero_runs_and_honours_the_exact_tariff_cutoff(tmp_path)
     assert estimate(client, store, meter, True, now + timedelta(minutes=4), intervals, cheap, 28) == (
         [None, None, None], "schedule_or_meter_unavailable",
     )
+
+
+def test_free_forecast_uses_a_separate_meter_profile_without_counting_top_up_twice(tmp_path):
+    store = home.Store(tmp_path / "model.sqlite")
+    client = Client()
+    meter = ImmersionMeter.from_entity(client, METER)
+    now = START - HALF
+    free_end = START + 2 * HALF
+    cheap_end = free_end + HALF
+    free = [{"start": START.isoformat(), "end": free_end.isoformat()}]
+    cheap = [{"start": START.isoformat(), "end": cheap_end.isoformat()}]
+    client.states[SCHEDULE_ENTITY] = {"state": "ready", "attributes": {
+        "generated_at": now.isoformat(),
+        "checks": [START.isoformat(), free_end.isoformat()],
+        "cutoff_margin_seconds": 300,
+        "check_window_seconds": 1800,
+    }}
+    for days in (1, 2, 3):
+        check = START - timedelta(days=days)
+        stop = check + 2 * HALF
+        store.immersion_history(METER, now - timedelta(days=28), [(check.isoformat(), stop.isoformat())], free=True)
+        paid_end = stop + timedelta(minutes=25)
+        store.immersion_history(METER, now - timedelta(days=28), [(stop.isoformat(), paid_end.isoformat())])
+        for slot, load in ((check, 1.0), (check + HALF, 0.5), (stop, 0.75)):
+            store.save_fallback(slot.date(), f"immersion:{METER}", slot, slot.strftime("%H:%M"), load)
+    store.commit()
+
+    intervals = [(START, START + HALF), (START + HALF, free_end), (free_end, cheap_end)]
+    values, status = estimate(client, store, meter, True, now, intervals, cheap, 28, free_rows=free, free_enabled=True)
+    assert values == pytest.approx([1.0, 0.5, 0.75])
+    assert status == "ready"
+
+    # The free-period rule also works on its own, without the schedule sensor.
+    del client.states[SCHEDULE_ENTITY]
+    values, status = estimate(client, store, meter, False, now, intervals, cheap, 28, free_rows=free, free_enabled=True)
+    assert values == pytest.approx([1.0, 0.5, 0])
+    assert status == "ready"
