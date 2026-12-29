@@ -1,5 +1,9 @@
 # Release notes
 
+## 0.1.157
+
+- Scheduled immersion top-ups now start only while the EcoNext DHW run is still scheduled after the 30-minute head start. Single half-hour runs are excluded from control and forecasts. A top-up that has already started can continue to the cylinder target or cheap-rate cutoff.
+
 ## 0.1.156
 
 - Fixed whole-home forecasts stopping when immersion-meter state history was unavailable. HEMS now tries five-minute Recorder statistics and falls back to forecast load that includes immersion when it cannot separate the two.
