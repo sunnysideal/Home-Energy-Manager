@@ -36,14 +36,20 @@ An MQTT broker is recommended for normal entity discovery. When Home Assistant e
 
 4. Refresh the App store.
 5. Install **Home Energy Manager**.
-6. Open the app's **Configuration** tab.
-7. Configure the entities for your installation.
-8. Leave **Operation mode** set to `forecast_only` for the first start.
-9. Start the app.
+6. Start the app and, as a Home Assistant administrator, select **Open Web UI → Settings**.
+7. Configure the entities for your installation. Start with **Inverter → House load energy total** and **Battery**.
+8. Leave **Operation mode** set to **Forecast only** (`forecast_only`).
+9. Select **Review changes**, save, then restart the app from its Home Assistant app page.
 
 Updates are delivered through the Home Assistant App store in the same way as other repository apps.
 
 ## Before configuring entities
+
+In **Forecast only**, starting without a house-load energy entity opens the web interface for setup. Forecasting starts after you configure that meter and restart. Choose an entity with recent history in Recorder so Home Energy Manager can learn the household baseline.
+
+The Settings page and the app's **Configuration** tab edit the same options. Entity suggestions show the friendly name, ID, unit and measurement type where available. You can type an ID directly if the entity is unavailable or not listed. Use **Advanced** for tuning and MQTT settings. To clear an existing MQTT password, use the **Configuration** tab.
+
+Web Settings requires Home Assistant Supervisor 2026.11.0 or later. If you cannot open it, update Supervisor or configure the app from the **Configuration** tab.
 
 An entity name is not enough to determine whether it is suitable. Check the entity under **Developer Tools → States** and confirm its state, unit and meaning.
 

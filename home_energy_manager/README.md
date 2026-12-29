@@ -6,10 +6,10 @@ Home Energy Manager is a Home Assistant app that forecasts household energy use 
 
 For a new installation:
 
-1. Complete the required entity settings in the app **Configuration** tab.
-2. Keep **Operation mode** set to `forecast_only`.
+1. Start the app and select **Open Web UI → Settings**.
+2. Choose the entity inputs for your installation and keep **Operation mode** set to **Forecast only** (`forecast_only`).
 3. Disable optional event features you do not use, such as Axle or Power Down handling.
-4. Start the app.
+4. Review and save your settings, then restart the app.
 5. Check the app log for missing/unavailable entities.
 6. Confirm the ASHP and whole-home forecast entities are updating.
 7. Confirm the forecast values and battery state match what you expect from Home Assistant.
