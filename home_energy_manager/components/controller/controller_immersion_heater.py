@@ -66,6 +66,8 @@ class ImmersionHeater:
         self.notification_posted = None
         self.off_pending = False
         self.permitted_until = None
+        self.free_active = False
+        self.last_forecast = None
         self.top_up = (DhwTopUp(config, self._entity_state)
                        if config.get('immersion_dhw_top_up_enabled') is True else None)
         self.publish_schedule = bool(self.top_up and config.get('publish_dhw_top_up_schedule'))
@@ -132,36 +134,63 @@ class ImmersionHeater:
 
     async def reconcile(self, stop):
         now = self.now()
-        if self.off_pending or (self.permitted_until and now >= self.permitted_until):
-            # Honour the last accepted end even if the tariff read is slow.
+        previous_end = self.permitted_until
+        expired = previous_end is not None and now >= previous_end
+        request_deadline = previous_end
+        if expired and self.free_active and self.top_up:
+            # A handoff can only keep the relay on briefly while rechecking
+            # paid permission if a fresh tariff already showed that rate.
+            _, paid_end, _ = tariff_permission(
+                self.last_forecast, now, self.stale_after, self.future_tolerance, top_up=True,
+            )
+            if paid_end is not None:
+                request_deadline = min(previous_end + timedelta(seconds=REQUEST_SECONDS), paid_end)
+        if self.off_pending or (expired and now >= request_deadline):
             self.permitted_until = None
+            self.free_active = False
             if self.top_up:
                 self.top_up.slot = None
             await self._off()
             return None
 
-        previous_end = self.permitted_until
-        forecast = await self._request(self.ha.state, self.forecast_entity, deadline=previous_end)
-        cheap_start, self.permitted_until, next_boundary = tariff_permission(
-            forecast, self.now(), self.stale_after, self.future_tolerance,
-            top_up=self.top_up is not None,
+        forecast = await self._request(self.ha.state, self.forecast_entity, deadline=request_deadline)
+        self.last_forecast = forecast
+        now = self.now()
+        _, self.permitted_until, next_boundary = tariff_permission(
+            forecast, now, self.stale_after, self.future_tolerance,
         )
+        self.free_active = self.permitted_until is not None
+        require_top_up = self.top_up is not None and not self.free_active
+        cheap_start = None
+        if require_top_up:
+            cheap_start, self.permitted_until, paid_boundary = tariff_permission(
+                forecast, now, self.stale_after, self.future_tolerance, top_up=True,
+            )
+            if paid_boundary is not None:
+                next_boundary = min(next_boundary, paid_boundary) if next_boundary else paid_boundary
+        elif self.top_up:
+            # The free rule owns this run, even if it overlaps an earlier top-up.
+            self.top_up.slot = None
+
+        check_deadline = self.permitted_until
+        if expired and check_deadline is not None:
+            check_deadline = min(check_deadline, request_deadline)
         state = None
         if self.permitted_until is not None or previous_end is None:
-            state = await self._switch_state(deadline=self.permitted_until)
-        if self.top_up:
+            state = await self._switch_state(deadline=check_deadline)
+        if require_top_up:
             if self.permitted_until is None:
                 self.top_up.slot = None
-            elif not await self.top_up.allowed(self.now(), cheap_start, self.permitted_until, relay_on=state == 'on'):
+            elif not await self.top_up.allowed(self.now(), cheap_start, check_deadline, relay_on=state == 'on'):
                 self.permitted_until = None
         if self.permitted_until is None and previous_end is not None:
             await self._off()
             return next_boundary
 
         now = self.now()
-        if self.permitted_until and now < self.permitted_until and state in ('on', 'off'):
+        if self.permitted_until and now < check_deadline and state in ('on', 'off'):
             start_deadline = self.permitted_until
-            if self.top_up:
+            if require_top_up:
                 start_deadline = min(start_deadline, self.top_up.slot + 2 * SLOT)
             if (state == 'off' and not stop.is_set()
                     and (start_deadline - now).total_seconds() > REQUEST_SECONDS):

@@ -8,10 +8,10 @@ configuration:
         description: Choose how the controller operates. Use forecast_only for a safe first installation because it forecasts without changing inverter settings.
       immersion_heater_switch_entity:
         name: Immersion heater switch
-        description: Optional switch entity for free-period heating or scheduled DHW top-ups in an active controller mode. Leave blank to disable.
+        description: Optional switch entity for free-period heating and optional scheduled DHW top-ups in an active controller mode. Leave blank to disable.
       immersion_dhw_top_up_enabled:
         name: Scheduled DHW immersion top-up
-        description: Top up 30 minutes after each EcoNext hot-water slot begins if electricity is cheap and the cylinder is below its EcoNext target. Replaces free-period-only operation for this switch.
+        description: Outside free periods, top up during an active EcoNext hot-water slot after a 30-minute delay if electricity is cheap and the cylinder is below its EcoNext target.
       safety_buffer_soc:
         name: Safety buffer SOC
         description: Minimum SOC percentage the controller aims to retain for normal operation to reduce the risk of peak-rate grid import.

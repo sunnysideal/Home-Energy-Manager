@@ -471,13 +471,14 @@ def apply_canonical(runtime: dict[str, Any], canonical: dict[str, Any]) -> None:
     ctl["dhw_target_temperature_entity"] = dhw.get("target_temperature", "")
     ctl["dhw_schedule_prefix"] = dhw.get("schedule_prefix", "")
     immersion_meter = dhw.get("immersion_energy_total", "")
+    immersion_active = (
+        bool(ctl.get("immersion_heater_switch_entity"))
+        and ctl.get("operation_mode") in ("minimise_export", "maximise_export", "export_generated")
+    )
     hf["immersion"] = {
         "energy_total": immersion_meter,
-        "scheduled_top_up": (
-            ctl.get("immersion_dhw_top_up_enabled") is True
-            and bool(ctl.get("immersion_heater_switch_entity"))
-            and ctl.get("operation_mode") in ("minimise_export", "maximise_export", "export_generated")
-        ),
+        "free_heating": immersion_active,
+        "scheduled_top_up": immersion_active and ctl.get("immersion_dhw_top_up_enabled") is True,
     }
     ctl["publish_dhw_top_up_schedule"] = bool(immersion_meter)
 
