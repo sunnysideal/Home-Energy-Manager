@@ -1,5 +1,9 @@
 # Release notes
 
+## 0.1.160
+
+- Open **Web UI → Diagnostics** to see the latest reported status, update times and issues for the Home Forecaster, Heat Pump Forecaster, Controller and Axle. Each component has a read-only detail page.
+
 ## 0.1.159
 
 - Configure Home Energy Manager from **Open Web UI → Settings**. Search Home Assistant entities, see their units and availability, and review changes before saving. Restart the app to apply saved settings. The tariff window editor is still available from the web interface.

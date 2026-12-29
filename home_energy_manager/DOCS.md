@@ -378,6 +378,19 @@ For low calibration in `minimise_export`, the controller prefers natural househo
 
 # Troubleshooting
 
+## Check component health in Diagnostics
+
+As a Home Assistant administrator, open **Home Energy Manager → Open Web UI → Diagnostics**. Diagnostics and Settings require Home Assistant Supervisor 2026.11.0 or later.
+
+The overview shows the state and last reported update for each component. Select a component to see more detail:
+
+- **Home Forecaster:** last successful forecast, reported issues, optional tariff and EV inputs, and battery-model status.
+- **Heat Pump Forecaster:** central heating and hot water availability separately, with forecast accuracy where available.
+- **Controller:** reported operation mode, forecast input readiness, and plan timestamps or issues when published by that mode.
+- **Axle:** integration availability and the current or next event, if there is one. “No event scheduled” is a normal status when the integration is available.
+
+Select **Refresh diagnostics** to read the latest Home Assistant states. “Waiting for entity” means Home Assistant has no state for the displayed entity ID yet. If an update time is older than expected or a state is unavailable, check the app’s **Log** tab and look up the displayed entity in **Developer Tools → States**.
+
 ## The app starts but forecast entities are missing
 
 - Check the app log for an unavailable required entity.

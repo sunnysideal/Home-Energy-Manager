@@ -22,7 +22,7 @@ It combines:
 5. Install **Home Energy Manager**.
 6. Start the app, then select **Open Web UI → Settings** and choose the Home Assistant entities for your installation.
 7. Leave **Operation mode** set to **Forecast only**. Review and save the settings, then restart the app.
-8. Check the forecast and health entities before enabling battery control.
+8. Use **Open Web UI → Diagnostics** to check component health and verify the forecast entities before enabling battery control.
 
 Home Energy Manager currently supports `aarch64` and `amd64` Home Assistant systems.
 

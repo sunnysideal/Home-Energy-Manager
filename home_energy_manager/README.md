@@ -10,7 +10,7 @@ For a new installation:
 2. Choose the entity inputs for your installation and keep **Operation mode** set to **Forecast only** (`forecast_only`).
 3. Disable optional event features you do not use, such as Axle or Power Down handling.
 4. Review and save your settings, then restart the app.
-5. Check the app log for missing/unavailable entities.
+5. Open **Web UI → Diagnostics** to check component status and any reported issues. See the app’s **Log** tab if you need more detail.
 6. Confirm the ASHP and whole-home forecast entities are updating.
 7. Confirm the forecast values and battery state match what you expect from Home Assistant.
 8. Only then select a battery-control mode if you want Home Energy Manager to write inverter settings.

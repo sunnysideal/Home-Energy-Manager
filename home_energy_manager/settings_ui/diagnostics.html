@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Home Energy Manager Diagnostics</title>
+  <style>
+    :root { color-scheme: light dark; font: 16px system-ui, sans-serif; }
+    body { margin: 0; background: Canvas; color: CanvasText; }
+    main { max-width: 960px; margin: auto; padding: 1.25rem; }
+    h1 { margin-bottom: .25rem; }
+    h2, h3 { margin: 0 0 .65rem; }
+    p { line-height: 1.5; }
+    nav { display: flex; flex-wrap: wrap; gap: .5rem 1rem; margin: .75rem 0; }
+    [aria-current="page"] { font-weight: 700; }
+    button { font: inherit; padding: .5rem .85rem; cursor: pointer; }
+    button:disabled { cursor: default; }
+    .toolbar { display: flex; align-items: center; flex-wrap: wrap; gap: .5rem 1rem; margin: 1rem 0; }
+    .toolbar p { margin: 0; }
+    #cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr)); gap: 1rem; }
+    article { border: 1px solid GrayText; border-radius: .6rem; padding: 1rem; overflow-wrap: anywhere; }
+    article p:last-child { margin-bottom: 0; }
+    dl { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .5rem 1rem; }
+    dt { font-weight: 600; }
+    dd { margin: 0; }
+    .badge { display: inline-block; border: 1px solid currentColor; border-radius: .35rem; padding: .2rem .45rem; font-weight: 600; }
+    .badge[data-tone="attention"] { background: #ffd98a; color: #442c00; }
+    .badge[data-tone="good"] { background: #c6e8cd; color: #16381d; }
+    .entity { color: GrayText; }
+  </style>
+  <script src="./diagnostics.js" defer></script>
+</head>
+<body>
+  <main>
+    <nav aria-label="Home Energy Manager">
+      <a href="../">Tariff windows</a>
+      <a href="../settings/">Settings</a>
+      <a href="./" aria-current="page">Diagnostics</a>
+    </nav>
+    <h1>Home Energy Manager Diagnostics</h1>
+    <p>Check what each component last reported to Home Assistant.</p>
+    <nav id="views" aria-label="Diagnostic pages">
+      <a href="#overview" aria-current="page">Overview</a>
+      <a href="#home">Home Forecaster</a>
+      <a href="#ashp">Heat Pump Forecaster</a>
+      <a href="#controller">Controller</a>
+      <a href="#axle">Axle</a>
+    </nav>
+    <div class="toolbar">
+      <button id="refresh" type="button">Refresh diagnostics</button>
+      <p id="status" role="status">Loading diagnostics…</p>
+    </div>
+    <section aria-labelledby="view-title">
+      <h2 id="view-title">Overview</h2>
+      <div id="cards"></div>
+    </section>
+    <p>For more detail, check the Home Energy Manager app’s <strong>Log</strong> tab in Home Assistant.</p>
+  </main>
+</body>
+</html>

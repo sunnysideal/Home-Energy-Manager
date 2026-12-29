@@ -110,11 +110,12 @@ def set_slot_price(start_text, end_text, price, tz_name):
 
 PAGE = """<!doctype html><html lang="en"><head><meta name="viewport" content="width=device-width, initial-scale=1"><title>Free electricity periods</title>
 <style>body{font:16px system-ui;margin:0;background:#fafafa;color:#222}main{max-width:720px;margin:auto;padding:20px}section{background:white;border-radius:12px;padding:18px;margin:16px 0;box-shadow:0 1px 5px #ddd}label{display:block;margin:12px 0}input{display:block;font:inherit;padding:8px;max-width:100%;box-sizing:border-box}button{font:inherit;border:0;border-radius:8px;padding:10px 16px;background:#03a9f4;color:white;cursor:pointer;margin:4px}button.remove{background:#666}.period{border-top:1px solid #ddd;padding:12px 0}small{color:#555}#message{min-height:1.5em}</style></head><body><main><h1>Free electricity periods</h1><p>Add or remove supplier-announced free import periods. Saved periods update forecasts and can trigger battery charging or immersion heating when configured.</p>
-<nav aria-label="Home Energy Manager"><a id="settings-link" href="./settings/">Settings</a></nav>
+<nav aria-label="Home Energy Manager"><a id="settings-link" href="./settings/">Settings</a> · <a id="diagnostics-link" href="./diagnostics/">Diagnostics</a></nav>
 <section><h2>Add a period</h2><label>Start <input id="start" type="datetime-local" step="1800"></label><label>End <input id="end" type="datetime-local" step="1800"></label><button id="add">Add period</button><p id="message" role="status"></p></section><section><h2>Saved periods</h2><div id="periods">Loading…</div></section></main>
 <script>
 const base = location.pathname.endsWith('/') ? location.pathname : location.pathname + '/';
 document.getElementById('settings-link').href = base + 'settings/';
+document.getElementById('diagnostics-link').href = base + 'diagnostics/';
 let timezone='Europe/London';
 function localIso(input){const date=new Date(input);if(!Number.isFinite(date.valueOf()))throw Error('Choose a valid date and time');return date.toISOString()}
 async function api(method,body){const r=await fetch(base+'api/windows',{method,headers:{'Content-Type':'application/json'},body:body?JSON.stringify(body):undefined});const v=await r.json();if(!r.ok)throw Error(v.error||'Unable to save');return v}
@@ -138,7 +139,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         path = self.path.partition("?")[0]
-        if path == "/settings" or path.startswith("/settings/"):
+        if path in ("/settings", "/diagnostics") or path.startswith(("/settings/", "/diagnostics/")):
             return handle_settings(self, path)
         if self.path.rstrip("/").endswith("/api/windows"):
             payload = {"windows": read_windows(), "timezone": os.getenv("HA_TIMEZONE", "Europe/London")}
@@ -147,7 +148,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = self.path.partition("?")[0]
-        if path == "/settings" or path.startswith("/settings/"):
+        if path in ("/settings", "/diagnostics") or path.startswith(("/settings/", "/diagnostics/")):
             return handle_settings(self, path)
         slot_request = self.path.rstrip("/").endswith("/api/slot")
         if not slot_request and not self.path.rstrip("/").endswith("/api/windows"):
