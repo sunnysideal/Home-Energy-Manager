@@ -41,6 +41,7 @@ def ingress(monkeypatch, tmp_path):
 
     monkeypatch.setattr(settings_web, "supervisor_json", supervisor)
     monkeypatch.setattr(settings_web, "SUPERVISOR_INGRESS", "127.0.0.1")
+    monkeypatch.setattr(settings_web, "AXLE_RUNTIME_OPTIONS", tmp_path / "options_axle.json")
     monkeypatch.setattr(tariff_editor, "STORE", tmp_path / "manual_tariff_windows.json")
     with tariff_editor.ThreadingHTTPServer(("127.0.0.1", 0), tariff_editor.Handler) as server:
         worker = Thread(target=server.serve_forever)
@@ -58,14 +59,14 @@ def ingress(monkeypatch, tmp_path):
                 conn.close()
 
         try:
-            yield request, options
+            yield request, options, core_states
         finally:
             server.shutdown()
             worker.join()
 
 
 def test_ingress_settings_load_entities_and_preserve_other_options_on_save(ingress):
-    request, options = ingress
+    request, options, _ = ingress
     assert "Settings" in request("GET", "/")[1]
     assert "Home Energy Manager Settings" in request("GET", "/settings/")[1]
     assert request("GET", "/api/windows")[1]["windows"] == []
@@ -97,7 +98,7 @@ def test_ingress_settings_load_entities_and_preserve_other_options_on_save(ingre
 
 
 def test_settings_reject_unauthorised_and_invalid_saves(ingress, monkeypatch):
-    request, options = ingress
+    request, options, _ = ingress
     path = "/settings/api/config"
     assert request("GET", path, group="system-users")[0] == 403
     assert request("POST", path, {}, group="")[0] == 403
@@ -117,3 +118,71 @@ def test_settings_reject_unauthorised_and_invalid_saves(ingress, monkeypatch):
     assert options["battery"] == original["battery"]
     monkeypatch.setattr(settings_web, "SUPERVISOR_INGRESS", "172.30.32.2")
     assert request("GET", path)[0] == 403
+
+
+def test_ingress_diagnostics_are_read_only_and_report_selected_states(ingress):
+    request, options, states = ingress
+    original = deepcopy(options)
+    settings_web.AXLE_RUNTIME_OPTIONS.write_text('{"publish_entity":"sensor.custom_axle"}')
+    states.extend([
+        {
+            "entity_id": "sensor.ashp_forecast_health",
+            "state": "degraded",
+            "attributes": {"ch_status": "fresh", "dhw_status": "unavailable", "reason": "DHW model unavailable"},
+        },
+        {
+            "entity_id": "sensor.home_energy_forecast_health",
+            "state": "healthy",
+            "last_updated": "2026-12-29T10:00:00+00:00",
+            "attributes": {
+                "capabilities": {"export_tariff": {"status": "unconfigured", "private": "not emitted"}},
+                "private": "not emitted",
+            },
+        },
+        {
+            "entity_id": "sensor.home_energy_controller",
+            "state": "unavailable",
+            "attributes": {"operation_mode": "minimise_export"},
+        },
+        {
+            "entity_id": "sensor.custom_axle",
+            "state": "idle",
+            "attributes": {"source_available": True, "event_available": False},
+        },
+    ])
+
+    assert 'href="./diagnostics/"' in request("GET", "/")[1]
+    assert "../diagnostics/" in request("GET", "/settings/")[1]
+    assert "Refresh diagnostics" in request("GET", "/diagnostics/")[1]
+    assert request("GET", "/diagnostics/diagnostics.js")[0] == 200
+    assert request("POST", "/diagnostics/api/status", {})[0] == 404
+    assert options == original
+
+    status, diagnostics = request("GET", "/diagnostics/api/status")
+    assert status == 200
+    assert "not emitted" not in json.dumps(diagnostics)
+    assert diagnostics["home"]["details"]["export_tariff"] == "unconfigured"
+    assert diagnostics["home"]["updated_at"] == "2026-12-29T10:00:00+00:00"
+    assert diagnostics["ashp"]["details"] == {
+        "ch_status": "fresh", "dhw_status": "unavailable", "reasons": ["DHW model unavailable"],
+    }
+    assert diagnostics["controller"]["state"] == "unavailable"
+    assert diagnostics["controller"]["details"] == {}
+    assert diagnostics["battery"]["state"] == "missing"
+    assert diagnostics["axle"]["entity_id"] == "sensor.custom_axle"
+    assert diagnostics["axle"]["details"]["event_available"] is False
+
+
+def test_ingress_diagnostics_reject_unauthorised_requests_and_report_core_errors(ingress, monkeypatch):
+    request, _, _ = ingress
+
+    def unavailable(path, payload=None):
+        assert path == settings_web.CORE_STATES and payload is None
+        raise settings_web.SettingsError(502, "Unable to contact Home Assistant.")
+
+    monkeypatch.setattr(settings_web, "supervisor_json", unavailable)
+    for path in ("/diagnostics/", "/diagnostics/diagnostics.js", "/diagnostics/api/status"):
+        assert request("GET", path, group="system-users")[0] == 403
+    assert request("GET", "/diagnostics/api/status") == (502, {"error": "Unable to contact Home Assistant."})
+    monkeypatch.setattr(settings_web, "SUPERVISOR_INGRESS", "172.30.32.2")
+    assert request("GET", "/diagnostics/api/status")[0] == 403

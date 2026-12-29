@@ -1,4 +1,4 @@
-"""Administrator-only Home Assistant ingress settings."""
+"""Administrator-only Home Assistant ingress settings and diagnostics."""
 
 import hashlib
 import hmac
@@ -21,6 +21,21 @@ SUPERVISOR_INGRESS = "172.30.32.2"
 OPTIONS_INFO = "/addons/self/info"
 OPTIONS_SAVE = "/addons/self/options"
 CORE_STATES = "/core/api/states"
+AXLE_RUNTIME_OPTIONS = Path("/data/options_axle.json")
+DIAGNOSTIC_ENTITIES = {
+    "home": ("sensor.home_energy_forecast_health", ("last_successful_forecast", "consecutive_failures")),
+    "battery": ("sensor.home_energy_manager_battery_model", ("generated_at",)),
+    "ashp": ("sensor.ashp_forecast_health", ("last_updated", "ch_status", "dhw_status")),
+    "ch_accuracy": ("sensor.ashp_ch_forecast_mae", ("unit_of_measurement",)),
+    "dhw_accuracy": ("sensor.ashp_dhw_thermal_energy_mae", ("unit_of_measurement",)),
+    "controller": ("sensor.home_energy_controller", (
+        "operation_mode", "controller_inputs_ready", "last_successful_plan", "last_plan_attempt",
+        "last_status_update", "message",
+    )),
+    "axle": ("sensor.home_energy_manager_axle", (
+        "last_status_update", "source_available", "event_available", "event_type", "start", "end",
+    )),
+}
 MAX_SAVE_BYTES = 65536
 SAVE_LOCK = Lock()
 REVISION_KEY = secrets.token_bytes(32)
@@ -183,12 +198,16 @@ def save_config(payload):
     return {"saved": True}
 
 
-def list_entities():
+def core_states():
     states = supervisor_json(CORE_STATES)
     if not isinstance(states, list):
         raise SettingsError(502, "Home Assistant did not return its entity list.")
+    return states
+
+
+def list_entities():
     entities = []
-    for state in states:
+    for state in core_states():
         entity_id = state.get("entity_id", "")
         if not ENTITY_ID.fullmatch(entity_id):
             continue
@@ -203,6 +222,62 @@ def list_entities():
     return sorted(entities, key=lambda entity: (str(entity["name"]).casefold(), entity["id"]))
 
 
+def axle_diagnostic_entity():
+    default = DIAGNOSTIC_ENTITIES["axle"][0]
+    try:
+        options = json.loads(AXLE_RUNTIME_OPTIONS.read_text())
+    except (OSError, ValueError):
+        return default
+    entity_id = options.get("publish_entity") if isinstance(options, dict) else None
+    return entity_id if isinstance(entity_id, str) and ENTITY_ID.fullmatch(entity_id) else default
+
+
+def diagnostic_messages(value):
+    if not isinstance(value, list):
+        return []
+    return [message for message in value if isinstance(message, str) and message]
+
+
+def read_diagnostics():
+    states = {state.get("entity_id"): state for state in core_states() if isinstance(state, dict)}
+    result = {}
+    for key, (entity_id, fields) in DIAGNOSTIC_ENTITIES.items():
+        if key == "axle":
+            entity_id = axle_diagnostic_entity()
+        entity = states.get(entity_id, {})
+        state = entity.get("state", "missing")
+        attributes = entity.get("attributes")
+        if not isinstance(attributes, dict) or state in ("missing", "unknown", "unavailable"):
+            attributes = {}
+        details = {
+            field: attributes[field] for field in fields
+            if isinstance(attributes.get(field), (str, int, float, bool))
+        }
+        if key == "home":
+            details["reasons"] = diagnostic_messages(attributes.get("reasons"))
+            capabilities = attributes.get("capabilities")
+            if isinstance(capabilities, dict):
+                for capability in ("export_tariff", "ev_smart_charging"):
+                    value = capabilities.get(capability)
+                    if isinstance(value, dict) and value.get("status") in ("configured", "unconfigured"):
+                        details[capability] = value["status"]
+        elif key == "ashp":
+            details["reasons"] = diagnostic_messages([attributes.get("reason")])
+        elif key == "controller":
+            errors = attributes.get("last_error")
+            if isinstance(errors, list):
+                details["reasons"] = diagnostic_messages([
+                    error.get("message") for error in errors if isinstance(error, dict)
+                ])
+        result[key] = {
+            "entity_id": entity_id,
+            "state": state,
+            "updated_at": details.get("last_status_update") or details.get("last_updated") or entity.get("last_updated"),
+            "details": details,
+        }
+    return result
+
+
 def json_reply(handler, status, payload):
     return handler.reply(status, json.dumps(payload).encode(), "application/json")
 
@@ -211,13 +286,13 @@ def handle_settings(handler, path):
     groups = handler.headers.get("X-Remote-User-Groups", "").split(",")
     if handler.client_address[0] != SUPERVISOR_INGRESS or "system-admin" not in groups:
         return json_reply(handler, 403, {
-            "error": "Open Settings with a Home Assistant administrator account and Supervisor 2026.11.0 or later.",
+            "error": "Open this page with a Home Assistant administrator account and Supervisor 2026.11.0 or later.",
         })
     try:
         if handler.command == "GET":
-            if path == "/settings":
+            if path in ("/settings", "/diagnostics"):
                 handler.send_response(308)
-                handler.send_header("Location", "settings/")
+                handler.send_header("Location", path[1:] + "/")
                 handler.send_header("Content-Length", "0")
                 handler.end_headers()
                 return
@@ -229,7 +304,15 @@ def handle_settings(handler, path):
                 return json_reply(handler, 200, read_config())
             if path == "/settings/api/entities":
                 return json_reply(handler, 200, list_entities())
-        elif handler.command == "POST" and path == "/settings/api/config":
+            if path == "/diagnostics/":
+                return handler.reply(200, (APP / "settings_ui/diagnostics.html").read_bytes(), "text/html; charset=utf-8")
+            if path == "/diagnostics/diagnostics.js":
+                return handler.reply(200, (APP / "settings_ui/diagnostics.js").read_bytes(), "text/javascript; charset=utf-8")
+            if path == "/diagnostics/api/status":
+                return json_reply(handler, 200, read_diagnostics())
+        if path == "/diagnostics" or path.startswith("/diagnostics/"):
+            return json_reply(handler, 404, {"error": "Diagnostics page not found."})
+        if handler.command == "POST" and path == "/settings/api/config":
             if handler.headers.get_content_type() != "application/json":
                 raise SettingsError(415, "Use application/json to save settings.")
             length = int(handler.headers.get("Content-Length", "0"))
