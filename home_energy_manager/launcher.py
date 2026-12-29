@@ -226,6 +226,11 @@ def load_and_split_options():
 def process_list(raw):
     controller = raw.get("controller") if isinstance(raw.get("controller"), dict) else {}
     mode = str(controller.get("operation_mode", "maximise_export"))
+    tariff_editor = ("tariff_editor", [sys.executable, "-u", "/app/tariff_editor.py"])
+    load = raw.get("home_forecaster", {}).get("load", {})
+    if mode == "forecast_only" and not load.get("energy_total_kwh"):
+        print("[manager] Setup only: configure the inverter house load energy total in Open Web UI → Settings, then restart", flush=True)
+        return [tariff_editor]
     if mode == "forecast_only": controller_script = "/app/runtime/controller/forecast_only.py"
     elif mode == "axle_only": controller_script = "/app/runtime/controller/axle_only.py"
     else: controller_script = "/app/runtime/controller/app.py"
@@ -234,7 +239,7 @@ def process_list(raw):
     elif mode == "axle_only":
         print("[manager] Axle Only selected: normal optimisation controller will not be started; writes are limited to Axle Export preparation/event handling", flush=True)
     return [
-        ("tariff_editor", [sys.executable, "-u", "/app/tariff_editor.py"]),
+        tariff_editor,
         ("ashp_forecaster", [sys.executable, "-u", "/app/runtime/ashp_forecaster/runner.py"]),
         ("home_forecaster", [sys.executable, "-u", "/app/runtime/home_forecaster/axle_pricing_runner.py"]),
         ("axle", [sys.executable, "-u", "/app/runtime/axle/main.py"]),

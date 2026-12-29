@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Home Energy Manager Settings</title>
+  <style>
+    :root { color-scheme: light dark; font: 16px system-ui, sans-serif; }
+    body { margin: 0; background: Canvas; color: CanvasText; }
+    main { max-width: 960px; margin: auto; padding: 1.25rem; }
+    h1 { margin-bottom: .25rem; }
+    p { line-height: 1.5; margin: .5rem 0; }
+    [hidden] { display: none !important; }
+    details, .panel { border: 1px solid GrayText; border-radius: .6rem; padding: .85rem; margin: .8rem 0; }
+    summary { font-weight: 650; cursor: pointer; }
+    .fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr)); gap: 1rem 1.4rem; margin: 1rem 0; }
+    label { display: block; font-weight: 600; }
+    input, select, button { font: inherit; }
+    input:not([type=checkbox]), select { box-sizing: border-box; width: 100%; padding: .5rem; margin: .35rem 0; }
+    input[type=checkbox] { width: 1.1rem; height: 1.1rem; margin: .5rem 0; }
+    small { display: block; line-height: 1.4; }
+    .field-status { margin-top: .35rem; }
+    .badge { display: inline-block; font-size: .8rem; border: 1px solid currentColor; border-radius: .25rem; padding: .1rem .3rem; margin-left: .4rem; }
+    button { padding: .5rem .85rem; cursor: pointer; }
+    button:disabled { cursor: default; }
+    button[type=submit], #save { font-weight: 650; }
+    .actions { display: flex; flex-wrap: wrap; gap: .5rem; margin-top: 1rem; }
+    .warning { border-inline-start: .25rem solid #b87813; padding-inline-start: .65rem; }
+    dialog { box-sizing: border-box; width: min(640px, 92vw); max-height: 85vh; border-radius: .6rem; }
+    dialog li { margin-bottom: .4rem; overflow-wrap: anywhere; }
+  </style>
+  <script src="./app.js" defer></script>
+</head>
+<body>
+  <main>
+    <nav aria-label="Home Energy Manager"><a href="../">Tariff windows</a></nav>
+    <h1>Home Energy Manager Settings</h1>
+    <p>Choose entities for your installation. Saving updates the app’s Configuration tab; restart the app to apply your changes.</p>
+    <p id="status" role="status">Loading settings…</p>
+    <button id="reload" type="button" hidden>Reload settings</button>
+    <form id="settings" hidden>
+      <div id="strategy" class="panel"></div>
+      <p id="mode-guide"></p>
+      <p id="entity-guide">Search by entity name or ID. You can also type an entity ID directly.</p>
+      <datalist id="ha-entities"></datalist>
+      <div id="groups"></div>
+      <details id="advanced"><summary>Advanced</summary></details>
+      <div class="actions">
+        <button id="review" type="submit" disabled>Review changes</button>
+      </div>
+    </form>
+    <dialog id="confirm" aria-labelledby="confirm-heading">
+      <h2 id="confirm-heading">Review changes</h2>
+      <p id="mode-warning" class="warning" hidden></p>
+      <ul id="changes"></ul>
+      <p>To apply these settings, restart Home Energy Manager from its app page.</p>
+      <div class="actions">
+        <button id="back" type="button" autofocus>Keep editing</button>
+        <button id="save" type="button">Save settings</button>
+      </div>
+    </dialog>
+  </main>
+</body>
+</html>

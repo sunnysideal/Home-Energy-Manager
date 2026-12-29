@@ -1,5 +1,9 @@
 # Release notes
 
+## 0.1.159
+
+- Configure Home Energy Manager from **Open Web UI → Settings**. Search Home Assistant entities, see their units and availability, and review changes before saving. Restart the app to apply saved settings. The tariff window editor is still available from the web interface.
+
 ## 0.1.158
 
 - Confirmed free electricity now takes priority over scheduled DHW top-ups. The immersion relay stays on for the entire free period, day or night. HEMS learns free heating separately from paid top-ups and counts overlapping periods once.

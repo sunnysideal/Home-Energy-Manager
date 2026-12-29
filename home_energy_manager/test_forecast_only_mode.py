@@ -1,6 +1,8 @@
 import importlib.util
 from pathlib import Path
 
+import yaml
+
 
 ROOT = Path(__file__).resolve().parent
 
@@ -16,10 +18,26 @@ def load_launcher():
 def test_forecast_only_selects_passive_controller():
     launcher = load_launcher()
     processes = launcher.process_list(
-        {"controller": {"operation_mode": "forecast_only"}}
+        {
+            "controller": {"operation_mode": "forecast_only"},
+            "home_forecaster": {"load": {"energy_total_kwh": "sensor.house_load_total"}},
+        }
     )
     controller = dict(processes)["controller"]
     assert controller[-1] == "/app/runtime/controller/forecast_only.py"
+
+
+def test_fresh_install_keeps_web_ui_running_until_load_meter_configured():
+    launcher = load_launcher()
+    options = yaml.safe_load((ROOT / "config.yaml").read_text())["options"]
+    runtime, _, _ = launcher.migrate_runtime_options(options)
+    assert list(dict(launcher.process_list(runtime))) == ["tariff_editor"]
+
+    options["inverter"]["house_load_energy_total_kwh"] = "sensor.house_load_total"
+    runtime, _, _ = launcher.migrate_runtime_options(options)
+    assert set(dict(launcher.process_list(runtime))) == {
+        "tariff_editor", "ashp_forecaster", "home_forecaster", "axle", "controller",
+    }
 
 
 def test_active_modes_select_active_controller():
