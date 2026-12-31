@@ -1,5 +1,9 @@
 # Release notes
 
+## 0.1.161
+
+- The Home Forecaster now learns typical household load for each weekday and half-hour. It blends the median from at least three matching days with the all-days baseline, so one unusually busy evening has less influence on future forecasts.
+
 ## 0.1.160
 
 - Open **Web UI → Diagnostics** to see the latest reported status, update times and issues for the Home Forecaster, Heat Pump Forecaster, Controller and Axle. Each component has a read-only detail page.

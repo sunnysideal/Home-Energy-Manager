@@ -34,6 +34,8 @@ RECENT_FADE_HOURS = 3
 RECENT_MULTIPLIER_MIN = 0.85
 RECENT_MULTIPLIER_MAX = 1.15
 RECENCY_HALF_LIFE_DAYS = 7.0
+MIN_MATCHING_WEEKDAYS = 3
+ALL_DAYS_BASELINE_WEIGHT = 2.0
 ASHP_STALE_HOURS = 2
 SOLCAST_STALE_HOURS = 26
 FALLBACK_RESERVE_SOC = 4.0
@@ -609,27 +611,32 @@ def rebuild_models(client: HAClient, store: Store, cfg: Config, now: datetime, f
 
 
 def baseline_for(store: Store, cfg: Config, target: datetime, min_slot_kwh: float, *, gross=False) -> float:
-    """Historical baseline with recency decay plus same-day-of-week weighting.
-
-    The existing 28-day history and 7-day recency half-life remain authoritative.
-    Day-of-week weighting is an additional multiplier only: samples from the same
-    weekday as the target receive ``same_weekday_weight``; every other day keeps
-    its normal recency weight. There is deliberately no weekday/weekend class.
-    """
-    enabled = bool(cfg.setting("day_of_week_weighting", True))
+    """Blend the all-days baseline with the median of matching weekdays."""
     same_weekday_weight = max(1.0, float(cfg.setting("same_weekday_weight", 1.5)))
+    use_weekdays = bool(cfg.setting("day_of_week_weighting", True)) and same_weekday_weight > 1.0
+    target_day = target.date()
 
     samples: list[tuple[float, float]] = []
+    matching_days: dict[date, list[float]] = {}
     rows = store.gross_baseline_samples(slot_key(target)) if gross else store.baseline_samples(slot_key(target))
     for row in rows:
-        d = date.fromisoformat(row["day"])
-        weight = recency_weight(d, target.date())
-        if enabled and d.weekday() == target.date().weekday():
-            weight *= same_weekday_weight
-        samples.append((float(row["baseline_kwh"]), weight))
+        sample_day = date.fromisoformat(row["day"])
+        value = float(row["baseline_kwh"])
+        samples.append((value, recency_weight(sample_day, target_day)))
+        if use_weekdays and sample_day.weekday() == target_day.weekday() and math.isfinite(value):
+            matching_days.setdefault(sample_day, []).append(value)
 
     result = weighted_winsorized_mean(samples)
-    return max(min_slot_kwh, result if result is not None else min_slot_kwh)
+    if result is None:
+        return min_slot_kwh
+    if len(matching_days) >= MIN_MATCHING_WEEKDAYS:
+        # A repeated half-hour at the autumn clock change still counts as one day.
+        weekday_median = statistics.median(statistics.median(values) for values in matching_days.values())
+        weekday_weight = len(matching_days) * (same_weekday_weight - 1.0)
+        result = (ALL_DAYS_BASELINE_WEIGHT * result + weekday_weight * weekday_median) / (
+            ALL_DAYS_BASELINE_WEIGHT + weekday_weight
+        )
+    return max(min_slot_kwh, result)
 
 
 def parse_forecast_list_attribute(state: dict[str, Any] | None) -> list[dict[str, Any]]:

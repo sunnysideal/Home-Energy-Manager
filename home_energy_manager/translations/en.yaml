@@ -379,11 +379,11 @@ configuration:
             name: History days
             description: Number of recent days used to learn the ordinary household load profile.
           day_of_week_weighting:
-            name: Weight matching weekdays
-            description: Give extra weight to historical samples from the same weekday as the day being forecast.
+            name: Learn weekly household routines
+            description: Use the typical load for the same weekday when at least three matching days are available for that half-hour.
           same_weekday_weight:
-            name: Same-weekday weight
-            description: Weight multiplier applied to matching weekdays when weekday weighting is enabled.
+            name: Same-weekday influence
+            description: Higher values give the typical load for the matching weekday more influence. Set to 1.0 to use the all-days baseline alone.
           forecast_interval_minutes:
             name: Forecast update interval
             description: Minutes between normal Home Energy Forecast recalculations.

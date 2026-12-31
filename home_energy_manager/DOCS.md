@@ -233,13 +233,13 @@ Only qualifying **Export** events cause battery action. Import events may be rep
 The defaults are suitable for most installations:
 
 - history: 28 days;
-- same-weekday weighting enabled;
+- weekly household routine learning enabled, with same-weekday influence set to 1.5;
 - 5-minute whole-home simulation interval;
 - fallback charge/discharge efficiency: 95%;
 - minimum baseline load: 200 W;
 - log level: INFO.
 
-Change these only when tuning forecast behaviour or diagnosing a problem.
+For each half-hour, the Home Forecaster blends the all-days baseline with the median load from the same weekday. It uses the all-days baseline alone until it has readings from at least three matching dates for that half-hour. This lets regular weekly routines influence the forecast without giving a single unusually busy evening the same influence. Raise **Same-weekday influence** if your household follows a strong weekly routine, or set it to 1.0 to use the all-days baseline alone.
 
 ### ASHP forecaster
 
