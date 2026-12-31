@@ -89,7 +89,7 @@ These are convenience summaries for comparing controlled behaviour with natural 
 
 The add-on retains:
 
-- 28-day recency-weighted winsorized-mean baseline model
+- 28-day household baseline that blends a recency-weighted all-days estimate with the typical load for the matching weekday
 - recent-load correction
 - ASHP Energy Forecaster CH/DHW inputs
 - Solcast PV
@@ -190,12 +190,12 @@ Mixed output slots are labelled `forced_charge_partial`,
 forced charge/discharge and pause controls.
 
 
-## v0.2.10 — same day-of-week baseline weighting
+## Weekly household routines
 
-Household baseline learning keeps the existing 28-day history, 7-day recency
-half-life, 10th/90th percentile winsorisation, and recent-load correction, and
-adds an extra multiplier for samples from the same day of week as the forecast
-target.
+The all-days baseline uses 28 days of history, a 7-day recency half-life and
+10th/90th percentile winsorisation. For each half-hour with at least three
+matching weekdays, the Home Forecaster blends this baseline with the median
+load from those dates. Each matching date counts once.
 
 Default settings:
 
@@ -205,9 +205,10 @@ settings:
   same_weekday_weight: 1.5
 ```
 
-For a Tuesday forecast, historical Tuesdays receive 1.5 times their normal
-recency weight. Every non-Tuesday keeps its normal recency weight. There is no
-weekday/weekend grouping.
+Raise `same_weekday_weight` if your household follows a strong weekly routine.
+With four matching dates, the default of `1.5` gives the weekday median half
+the influence in the blend. Set the value to `1.0` or disable
+`day_of_week_weighting` to use the all-days baseline alone.
 
 
 ## v0.2.11 — true meter preference and EV forecast exclusion
