@@ -384,6 +384,9 @@ configuration:
           same_weekday_weight:
             name: Same-weekday influence
             description: Higher values give the typical load for the matching weekday more influence. Set to 1.0 to use the all-days baseline alone.
+          exclude_free_load_samples:
+            name: Exclude free periods from household load learning
+            description: Skip half-hours that overlap confirmed 0p/kWh import periods when learning ordinary household load and adjusting the forecast for recent usage.
           forecast_interval_minutes:
             name: Forecast update interval
             description: Minutes between normal Home Energy Forecast recalculations.

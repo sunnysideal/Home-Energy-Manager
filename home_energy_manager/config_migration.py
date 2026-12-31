@@ -148,6 +148,7 @@ def _normalise_legacy_home_forecaster(raw: dict[str, Any]) -> None:
         ("history_days", 28),
         ("day_of_week_weighting", True),
         ("same_weekday_weight", 1.5),
+        ("exclude_free_load_samples", False),
         ("forecast_interval_minutes", 5),
         ("controller_refresh_request_entity", "sensor.home_energy_forecast_refresh_request"),
         ("charge_efficiency", 0.95),

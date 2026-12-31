@@ -210,6 +210,11 @@ With four matching dates, the default of `1.5` gives the weekday median half
 the influence in the blend. Set the value to `1.0` or disable
 `day_of_week_weighting` to use the all-days baseline alone.
 
+Set `settings.exclude_free_load_samples` to `true` if you use extra electricity
+during confirmed 0p/kWh periods. The forecaster skips overlapping half-hours
+when learning ordinary household load or adjusting for recent usage. Actual
+energy and tariff reporting are unaffected. The default is `false`.
+
 
 ## v0.2.11 — true meter preference and EV forecast exclusion
 

@@ -18,6 +18,7 @@ options:
     history_days: 28
     day_of_week_weighting: true
     same_weekday_weight: 1.5
+    exclude_free_load_samples: false
     forecast_interval_minutes: 5
     controller_refresh_request_entity: sensor.home_energy_forecast_refresh_request
     charge_efficiency: 0.95
@@ -82,6 +83,7 @@ schema:
     history_days: int(7,90)
     day_of_week_weighting: bool
     same_weekday_weight: float(1.0,10.0)
+    exclude_free_load_samples: bool
     forecast_interval_minutes: int(1,60)
     controller_refresh_request_entity: str
     charge_efficiency: float(0.5,1.0)
