@@ -1,5 +1,9 @@
 # Release notes
 
+## 0.1.162
+
+- Added **Exclude free periods from household load learning** under Advanced → Home forecast. Turn it on to prevent extra appliance use during confirmed 0p/kWh periods from inflating later household load forecasts.
+
 ## 0.1.161
 
 - The Home Forecaster now learns typical household load for each weekday and half-hour. It blends the median from at least three matching days with the all-days baseline, so one unusually busy evening has less influence on future forecasts.

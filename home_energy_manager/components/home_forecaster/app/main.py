@@ -162,6 +162,10 @@ class Store:
                 baseline_kwh REAL NOT NULL,
                 PRIMARY KEY(day, start_iso)
             );
+            CREATE TABLE IF NOT EXISTS free_load_windows (
+                start_epoch REAL PRIMARY KEY,
+                end_epoch REAL NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS dhw_run_slots (
                 day TEXT NOT NULL,
                 run_index INTEGER NOT NULL,
@@ -220,14 +224,40 @@ class Store:
     def commit(self) -> None:
         self.db.commit()
 
-    def baseline_samples(self, slot_key: str) -> list[sqlite3.Row]:
-        return list(self.db.execute("SELECT day,baseline_kwh FROM baseline_slots WHERE slot_key=?", (slot_key,)))
+    def baseline_samples(self, slot_key: str, *, gross=False, exclude_free=False) -> list[sqlite3.Row]:
+        if gross:
+            sql = """SELECT day,energy_kwh AS baseline_kwh FROM fallback_slots
+                     WHERE profile='baseline_with_immersion' AND slot_key=?"""
+        else:
+            sql = "SELECT day,baseline_kwh FROM baseline_slots WHERE slot_key=?"
+        if exclude_free:
+            sql += """ AND NOT EXISTS (
+                SELECT 1 FROM free_load_windows
+                WHERE start_epoch < unixepoch(start_iso) + 1800 AND end_epoch > unixepoch(start_iso)
+            )"""
+        return list(self.db.execute(sql, (slot_key,)))
 
     def gross_baseline_samples(self, slot_key: str) -> list[sqlite3.Row]:
-        return list(self.db.execute(
-            "SELECT day,energy_kwh AS baseline_kwh FROM fallback_slots WHERE profile='baseline_with_immersion' AND slot_key=?",
-            (slot_key,),
-        ))
+        return self.baseline_samples(slot_key, gross=True)
+
+    def observe_free_load_windows(self, windows, cutoff: datetime, now: datetime) -> None:
+        cutoff_epoch, now_epoch = cutoff.timestamp(), now.timestamp()
+        # Record only elapsed time, so a future cancellation can't pollute history.
+        with self.db:
+            self.db.execute("DELETE FROM free_load_windows WHERE end_epoch <= ?", (cutoff_epoch,))
+            self.db.executemany(
+                """INSERT INTO free_load_windows(start_epoch,end_epoch) VALUES(?,?)
+                   ON CONFLICT(start_epoch) DO UPDATE SET end_epoch=excluded.end_epoch
+                   WHERE excluded.end_epoch > free_load_windows.end_epoch""",
+                [(max(cutoff_epoch, parse_dt(row["start"]).timestamp()),
+                  min(now_epoch, parse_dt(row["end"]).timestamp())) for row in windows],
+            )
+
+    def is_free_load_slot(self, start: datetime, end: datetime) -> bool:
+        return self.db.execute(
+            "SELECT 1 FROM free_load_windows WHERE start_epoch < ? AND end_epoch > ? LIMIT 1",
+            (end.timestamp(), start.timestamp()),
+        ).fetchone() is not None
 
     def fallback(self, day: date, profile: str, key: str, fold: int = 0) -> float | None:
         rows = list(self.db.execute("SELECT start_iso,energy_kwh FROM fallback_slots WHERE day=? AND profile=? AND slot_key=? ORDER BY start_iso", (day.isoformat(), profile, key)))
@@ -618,7 +648,9 @@ def baseline_for(store: Store, cfg: Config, target: datetime, min_slot_kwh: floa
 
     samples: list[tuple[float, float]] = []
     matching_days: dict[date, list[float]] = {}
-    rows = store.gross_baseline_samples(slot_key(target)) if gross else store.baseline_samples(slot_key(target))
+    rows = store.baseline_samples(
+        slot_key(target), gross=gross, exclude_free=cfg.setting("exclude_free_load_samples", False),
+    )
     for row in rows:
         sample_day = date.fromisoformat(row["day"])
         value = float(row["baseline_kwh"])
@@ -1312,18 +1344,23 @@ def recent_baseline_multiplier(client: HAClient, store: Store, cfg: Config, now:
     load_e = cfg.section("load")["energy_total_kwh"]
     ch_e = cfg.section("ashp")["ch_energy_total_kwh"]
     dhw_e = cfg.section("ashp")["dhw_energy_total_kwh"]
-    start = now - timedelta(hours=RECENT_LOOKBACK_HOURS + 1)
+    utc_now = now.astimezone(timezone.utc)
+    start = utc_now - timedelta(hours=RECENT_LOOKBACK_HOURS + 1)
     entities = [load_e, ch_e, dhw_e] + ([meter.entity] if meter else [])
     hist = client.history(entities, start, now, timeout=45)
     immersion_energy = meter.history_energy(client, hist, start, now) if meter else None
     floor = float(cfg.setting("minimum_baseline_w", 200)) / 1000 * 0.5
-    now_floor = now.replace(minute=(now.minute // 30) * 30, second=0, microsecond=0)
-    boundaries = [now_floor - timedelta(minutes=30 * i) for i in range(4, -1, -1)]
+    now_floor = now.replace(minute=(now.minute // 30) * 30, second=0, microsecond=0).astimezone(timezone.utc)
+    boundaries = [(now_floor - timedelta(minutes=30 * i)).astimezone(now.tzinfo)
+                  for i in range(RECENT_LOOKBACK_HOURS * 2, -1, -1)]
+    exclude_free = cfg.setting("exclude_free_load_samples", False)
     actual_sum = expected_sum = 0.0
     valid = 0
     for a, b in zip(boundaries[:-1], boundaries[1:]):
+        if exclude_free and store.is_free_load_slot(a, b):
+            continue
         load = diff_cumulative(hist.get(load_e, []), a, b)
-        gross = bool(meter and not store.baseline_samples(slot_key(a)))
+        gross = bool(meter and not store.baseline_samples(slot_key(a), exclude_free=exclude_free))
         immersion = immersion_energy(a, b) if immersion_energy and not gross else 0.0
         if load is None or immersion is None:
             continue
@@ -1857,24 +1894,6 @@ def make_forecast(client: HAClient, store: Store, cfg: Config, now: datetime) ->
         e = starts[i + 1] if i + 1 < len(starts) else horizon_end
         durations_h.append((e.astimezone(timezone.utc) - s.astimezone(timezone.utc)).total_seconds() / 3600)
 
-    # Baseline model + recent correction.
-    recent_mult = 1.0
-    try:
-        recent_mult = recent_baseline_multiplier(client, store, cfg, now, meter=meter)
-    except Exception as exc:
-        reasons.append(f"Recent-load correction unavailable: using 1.0x ({exc})")
-    baseline: list[float] = []
-    gross_baseline: list[bool] = []
-    for s, dh in zip(starts, durations_h):
-        gross = bool(meter and not store.baseline_samples(slot_key(s)))
-        gross_baseline.append(gross)
-        full = baseline_for(store, cfg, s, min_full_slot_kwh, gross=gross)
-        elapsed_h = max(0.0, (s.astimezone(timezone.utc) - now.astimezone(timezone.utc)).total_seconds() / 3600)
-        fade = max(0.0, 1.0 - elapsed_h / RECENT_FADE_HOURS)
-        mult = 1.0 + (recent_mult - 1.0) * fade
-        value = full * mult * (dh / 0.5)
-        baseline.append(max(float(cfg.setting("minimum_baseline_w", 200)) / 1000.0 * dh, value))
-
     # ASHP forecast owns both CH and DHW. Fresh detailed slots are authoritative;
     # yesterday's actual profile is retained only as a resilience fallback.
     ashp_state = client.state_optional(cfg.section("ashp")["forecast_48h"])
@@ -2002,6 +2021,32 @@ def make_forecast(client: HAClient, store: Store, cfg: Config, now: datetime) ->
             overrides_read = False
             reasons.append(f"Manual import override rejected: {exc}")
 
+    # Use only confirmed tariff intervals to identify unusual household load.
+    confirmed_overrides = override_windows + edf_overrides
+    exclude_free = cfg.setting("exclude_free_load_samples", False)
+    if exclude_free and overrides_read:
+        cutoff, _ = day_bounds(now.date() - timedelta(days=int(cfg.setting("history_days", 28))), tz)
+        observed_free = confirmed_zero_import_windows(published_import_rates, confirmed_overrides, cutoff, now)
+        store.observe_free_load_windows(observed_free, cutoff, now)
+
+    # Baseline model + recent correction.
+    recent_mult = 1.0
+    try:
+        recent_mult = recent_baseline_multiplier(client, store, cfg, now, meter=meter)
+    except Exception as exc:
+        reasons.append(f"Recent-load correction unavailable: using 1.0x ({exc})")
+    baseline: list[float] = []
+    gross_baseline: list[bool] = []
+    for s, dh in zip(starts, durations_h):
+        gross = bool(meter and not store.baseline_samples(slot_key(s), exclude_free=exclude_free))
+        gross_baseline.append(gross)
+        full = baseline_for(store, cfg, s, min_full_slot_kwh, gross=gross)
+        elapsed_h = max(0.0, (s.astimezone(timezone.utc) - utc_now).total_seconds() / 3600)
+        fade = max(0.0, 1.0 - elapsed_h / RECENT_FADE_HOURS)
+        mult = 1.0 + (recent_mult - 1.0) * fade
+        value = full * mult * (dh / 0.5)
+        baseline.append(max(min_full_slot_kwh * (dh / 0.5), value))
+
     overnight_blocks = find_overnight_blocks(supplier_import_rates, tz)
     overnight_blocks.sort(key=lambda x: x[0])
     controller_status = client.state_optional("sensor.home_energy_controller")
@@ -2072,7 +2117,6 @@ def make_forecast(client: HAClient, store: Store, cfg: Config, now: datetime) ->
     recurring_windows = tariff_calendar.regular_clock_windows(store, now, tz)
     if not recurring_windows and selected_offpeak:
         recurring_windows = [(selected_offpeak[0], selected_offpeak[1])]
-    confirmed_overrides = override_windows + edf_overrides
     zero_import_windows = confirmed_zero_import_windows(
         published_import_rates, confirmed_overrides, now, horizon_end, recurring_windows
     ) if overrides_read else []

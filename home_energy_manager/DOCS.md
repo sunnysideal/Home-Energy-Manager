@@ -234,12 +234,15 @@ The defaults are suitable for most installations:
 
 - history: 28 days;
 - weekly household routine learning enabled, with same-weekday influence set to 1.5;
+- exclusion of free periods from household load learning disabled;
 - 5-minute whole-home simulation interval;
 - fallback charge/discharge efficiency: 95%;
 - minimum baseline load: 200 W;
 - log level: INFO.
 
 For each half-hour, the Home Forecaster blends the all-days baseline with the median load from the same weekday. It uses the all-days baseline alone until it has readings from at least three matching dates for that half-hour. This lets regular weekly routines influence the forecast without giving a single unusually busy evening the same influence. Raise **Same-weekday influence** if your household follows a strong weekly routine, or set it to 1.0 to use the all-days baseline alone.
+
+If you run extra appliances when electricity is free, enable **Exclude free periods from household load learning** under **Web UI → Settings → Advanced → Home forecast**. The forecaster skips any half-hour that overlaps a confirmed 0p/kWh import period when learning ordinary household load or adjusting for recent usage. It recognises published supplier rates, EDF Power Perks and saved manual free periods. It remembers free periods it observes with the setting enabled; older samples are only skipped if their tariff can still be verified. Actual usage and costs are still reported, and the rules for free-period battery charging and immersion heating still apply.
 
 ### ASHP forecaster
 
