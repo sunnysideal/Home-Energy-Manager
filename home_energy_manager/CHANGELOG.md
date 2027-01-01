@@ -1,5 +1,10 @@
 # Release notes
 
+## 0.1.163
+
+- Fixed the heat pump forecast switching to degree days after midnight despite having weather and solar forecasts for the rest of today. The add-on log now shows which inputs are missing and how many slots are affected.
+- Keeps the last heat pump forecast in place during a Home Assistant outage or while a previously available heating schedule is temporarily unreadable.
+
 ## 0.1.162
 
 - Added **Exclude free periods from household load learning** under Advanced → Home forecast. Turn it on to prevent extra appliance use during confirmed 0p/kWh periods from inflating later household load forecasts.

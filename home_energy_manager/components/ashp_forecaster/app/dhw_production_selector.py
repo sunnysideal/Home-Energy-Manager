@@ -6,6 +6,8 @@ from datetime import datetime, timedelta, timezone
 import sqlite3
 from typing import Any, Callable
 
+from ha_errors import HomeAssistantUnavailable
+
 
 THERMAL_FORECAST_ENTITY = "sensor.ashp_dhw_thermal_forecast_next_48h"
 SOURCE_KEY = "dhw_production_source"
@@ -178,6 +180,8 @@ def select_dhw_forecast(
 
     try:
         state = get_state(THERMAL_FORECAST_ENTITY)
+    except HomeAssistantUnavailable:
+        raise
     except Exception as exc:
         _persist_source(db, "invalid")
         raise RuntimeError("DHW thermal forecast entity could not be read") from exc

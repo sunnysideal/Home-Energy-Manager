@@ -19,6 +19,7 @@ from zoneinfo import ZoneInfo
 
 from ashp_database import DB_PATH
 from common.mqtt import MQTTPublisher
+from ha_errors import HomeAssistantUnavailable
 
 LOG = logging.getLogger("ashp_forecast")
 HA_API = "http://supervisor/core/api"
@@ -117,11 +118,12 @@ class HAClient:
                 return json.loads(raw) if raw else None
         except HTTPError as exc:
             detail = exc.read().decode(errors="replace")
-            raise RuntimeError(f"Home Assistant API {method} {path} failed: {exc.code} {detail}") from exc
+            error = HomeAssistantUnavailable if exc.code >= 500 else RuntimeError
+            raise error(f"Home Assistant API {method} {path} failed: {exc.code} {detail}") from exc
         except TimeoutError as exc:
-            raise RuntimeError(f"Home Assistant API request timed out: {path}") from exc
+            raise HomeAssistantUnavailable(f"Home Assistant API request timed out: {path}") from exc
         except URLError as exc:
-            raise RuntimeError(f"Home Assistant API unavailable: {exc}") from exc
+            raise HomeAssistantUnavailable(f"Home Assistant API unavailable: {exc}") from exc
 
     def get_config(self) -> dict[str, Any]:
         return self._request("GET", "/config")
@@ -1098,7 +1100,8 @@ def publish(
                 dates = {slot["start"][:10] for slot in forecast if parse_dt(slot["start"]).timestamp() < end.timestamp()}
                 daily = {day: info for day, info in ch_diagnostics["ch_daily_models"].items() if day in dates}
                 models = {info["model"] for info in daily.values()}
-                reasons = {info["fallback_reason"] for info in daily.values() if "fallback_reason" in info}
+                reasons = {reason for info in daily.values()
+                           for reason in info.get("fallback_reason", "").split(",") if reason}
                 if models:
                     attrs.update(model=next(iter(models)) if len(models) == 1 else "mixed",
                                  ch_daily_models=daily, ch_fallback_reason=",".join(sorted(reasons)) or None)

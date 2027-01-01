@@ -101,6 +101,58 @@ def test_dhw_failure_publishes_fresh_ch_and_unknown_combined_energy(monkeypatch)
     assert health["attributes"]["dhw_status"] == "unavailable"
 
 
+def test_generation_holds_published_forecast_until_schedule_recovers(monkeypatch, tmp_path, caplog):
+    tz = ZoneInfo("Europe/London")
+    store = runner.legacy.Store(tmp_path / "ashp.db")
+    client = RecordingClient(tz)
+    client.ch_schedule_models = {}
+    cfg = _cfg()
+    cfg.ch_schedule_prefix = "number.test_"
+    entity = "sensor.ashp_forecast_remaining_today"
+    state = "1"
+    fail_transport = False
+
+    def get_state(name):
+        if name.endswith("wednesday_pm"):
+            if fail_transport:
+                raise runner.legacy.HomeAssistantUnavailable("HA restarting")
+            return {"state": state}
+        return {"state": "1"}
+
+    def publish(client, store, cfg, tz):
+        value = 12.92 if client.ch_schedule_bits["wednesday_pm"] == 1 else 12.30
+        client.set_sensor(entity, value, {"model": "heat_demand_divided_by_cop"})
+
+    monkeypatch.setattr(client, "get_state", get_state)
+    monkeypatch.setattr(runner, "_complete_ch_observations", lambda *args: None)
+    monkeypatch.setattr(runner, "_complete_weather_observations", lambda *args: None)
+    monkeypatch.setattr(runner.legacy, "run_once", publish)
+
+    runner._run_generation(client, store, cfg, tz)
+    good = client.states[entity]
+    snapshot = store.db.execute("SELECT observed_utc FROM ch_schedule_observations").fetchall()
+    assert snapshot
+    fail_transport = True
+    with pytest.raises(runner.legacy.HomeAssistantUnavailable):
+        runner._run_generation(client, store, cfg, tz)
+    assert client.states[entity] == good
+    fail_transport = False
+    state = "unavailable"
+    for _ in range(2):
+        runner._run_generation(client, store, cfg, tz)
+        assert client.states[entity] == good
+        assert client.ch_schedule_bits["wednesday_pm"] == 1
+        assert client.states[runner.HEALTH_ENTITY]["attributes"]["ch_status"] == "stale"
+    assert store.db.execute("SELECT observed_utc FROM ch_schedule_observations").fetchall() == snapshot
+    assert "retaining last published ASHP forecast" in caplog.text
+
+    state = "2"
+    runner._run_generation(client, store, cfg, tz)
+    assert client.states[entity]["state"] == 12.30
+    assert client.states[runner.HEALTH_ENTITY]["state"] == "healthy"
+    store.db.close()
+
+
 def test_ch_only_builder_reuses_canonical_forecast_and_restores_dhw_builder(monkeypatch):
     tz = ZoneInfo("Europe/London")
     client = RecordingClient(tz)

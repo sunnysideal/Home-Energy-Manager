@@ -10,6 +10,7 @@ from datetime import date, datetime, time, timedelta, timezone
 from statistics import fmean
 
 from ch_schedule import state_for
+from ha_errors import HomeAssistantUnavailable
 
 UTC = timezone.utc
 HDD_BASE = 15.5
@@ -271,6 +272,8 @@ def solcast_slots(client, cfg, now, tz):
             rows = attrs.get("detailedForecast") or attrs.get("detailed_forecast") or []
             if isinstance(rows, str):
                 rows = json.loads(rows)
+        except HomeAssistantUnavailable:
+            raise
         except (RuntimeError, ValueError, TypeError):
             continue
         if not isinstance(rows, list):
@@ -293,7 +296,7 @@ def solcast_slots(client, cfg, now, tz):
     return result
 
 
-def mean_solcast(slots, start, end):
+def mean_solcast(slots, start, end, *, allow_interpolation=True):
     if start >= end:
         return None
     cursor = start
@@ -303,6 +306,8 @@ def mean_solcast(slots, start, end):
         step = timedelta(minutes=30)
         value = slots.get(slot)
         if value is None:
+            if not allow_interpolation:
+                return None
             before, after = slots.get(slot - step), slots.get(slot + step)
             if before is None or after is None:
                 return None
@@ -311,6 +316,93 @@ def mean_solcast(slots, start, end):
         total += value * (limit - cursor).total_seconds()
         cursor = limit
     return total / (end - start).total_seconds()
+
+
+def daily_inputs(day, starts, step, now, elapsed_history, temp, wind, pv, saved_forecast):
+    """Build full-day model features, requiring live forecast coverage only after issue time."""
+    missing_weather = missing_pv = missing_observations = 0
+    remaining_slots = elapsed_slots = 0
+    portions = []
+    for at in starts:
+        end = at + step
+        elapsed = min(1.0, max(0.0, (now - at) / step))
+        future = (None,) * len(FEATURES)
+        if elapsed < 1:
+            begin = max(at, now)
+            midpoint = begin + (end - begin) / 2
+            future = (
+                points_at(temp, midpoint),
+                points_at(wind, midpoint),
+                mean_solcast(pv, begin, end, allow_interpolation=False),
+            )
+            remaining_slots += 1
+            missing_weather += None in future[:2]
+            missing_pv += future[2] is None
+
+        observed = (None,) * len(FEATURES)
+        if elapsed > 0:
+            elapsed_slots += 1
+            observed = tuple(elapsed_history[name].average(at, min(now, end))
+                             if name in elapsed_history else None for name in FEATURES)
+            observed = tuple(None if i > 0 and value is not None and value < 0 else value
+                             for i, value in enumerate(observed))
+            missing_observations += None in observed
+
+        # A previous issue can cover elapsed slots after providers roll their forecasts forward.
+        saved = saved_forecast.get(at, (None,) * len(FEATURES))
+        if elapsed == 0:
+            saved_forecast[at] = tuple(value if value is not None else old
+                                       for value, old in zip(future, saved))
+        elif None in observed:
+            elapsed_end = min(now, end)
+            midpoint = at + (elapsed_end - at) / 2
+            forecast = points_at(temp, midpoint), points_at(wind, midpoint), mean_solcast(pv, at, elapsed_end)
+            observed = tuple(measured if measured is not None else old if old is not None else predicted
+                             for measured, old, predicted in zip(observed, saved, forecast))
+        if 0 < elapsed < 1 and None not in (*observed, *future):
+            # Save the active slot's blended estimate too, including on the first run after startup.
+            saved_forecast[at] = tuple(elapsed * a + (1 - elapsed) * b for a, b in zip(observed, future))
+        portions.append((elapsed, observed, future))
+
+    if missing_weather or missing_pv or missing_observations:
+        LOG.info(
+            "ASHP CH inputs day=%s weather_missing_slots=%d/%d pv_missing_slots=%d/%d "
+            "observations_missing_slots=%d/%d",
+            day, missing_weather, remaining_slots, missing_pv, remaining_slots,
+            missing_observations, elapsed_slots,
+        )
+    reasons = []
+    if missing_weather:
+        reasons.append("incomplete_weather_forecast")
+    if missing_pv:
+        reasons.append("incomplete_pv_forecast")
+    if reasons:
+        return None, ",".join(reasons)
+
+    if elapsed_slots == 0:
+        return [future for _, _, future in portions], None
+
+    # A cold start may have neither history nor a saved forecast for some elapsed time.
+    # Estimate only that elapsed portion from the same day's available inputs.
+    means = []
+    for i in range(len(FEATURES)):
+        available = [(value, fraction) for elapsed, observed, future in portions
+                     for value, fraction in ((observed[i], elapsed), (future[i], 1 - elapsed))
+                     if value is not None]
+        duration = sum(fraction for _, fraction in available)
+        if not duration:
+            return None, "incomplete_observations"
+        means.append(sum(value * fraction for value, fraction in available) / duration)
+
+    observations = []
+    for elapsed, observed, future in portions:
+        if elapsed == 0:
+            observations.append(future)
+        else:
+            past = tuple(value if value is not None else mean for value, mean in zip(observed, means))
+            observations.append(past if elapsed == 1 else
+                                tuple(elapsed * a + (1 - elapsed) * b for a, b in zip(past, future)))
+    return observations, None
 
 
 def allocate(total, weights):
@@ -332,6 +424,8 @@ class HeatCopForecaster:
         self.training_key = None
         self.completed_days = {}
         self.rolling_days = {}
+        self.saved_forecast = {}
+        self.saved_slot_modes = {}
 
     def refresh_training(self, client, entities, today, tz, now):
         key = (tz.key, tuple(entities.items()))
@@ -395,22 +489,31 @@ class HeatCopForecaster:
                               **training_diagnostics}, rolling
         try:
             attrs = client.get_state(cfg.weather_entity).get("attributes", {})
-            wind_scale = unit_scale(attrs.get("wind_speed_unit"), "wind")
-            temperature_scale = unit_scale(attrs.get("temperature_unit"), "temperature")
-            temp, wind = weather_points(client.provider_weather, wind_scale)
-            if temperature_scale is None:
-                temp = {}
-            pv = solcast_slots(client, cfg, now, tz)
-        except RuntimeError:
-            return forecast, {"model": FALLBACK, "ch_fallback_reason": "forecast_inputs_unavailable",
-                              **training_diagnostics}, rolling
+        except HomeAssistantUnavailable:
+            raise
+        except RuntimeError as exc:
+            LOG.warning("ASHP CH weather forecast metadata unavailable: %s", exc)
+            attrs = {}
+        wind_scale = unit_scale(attrs.get("wind_speed_unit"), "wind")
+        temp, wind = weather_points(client.provider_weather, wind_scale)
+        if unit_scale(attrs.get("temperature_unit"), "temperature") is None:
+            temp = {}
+        pv = solcast_slots(client, cfg, now, tz)
+        day_start = midnight(today, tz)
+        self.saved_forecast = {at: values for at, values in self.saved_forecast.items() if at >= day_start}
         try:
             past = read_history(client, {k: entities[k] for k in ("temperature", "wind", "pv")},
-                                midnight(today, tz) - timedelta(hours=1), now)
+                                day_start - HOUR, now)
         except RuntimeError:
             past = {}
         output = [dict(row) for row in forecast]
         by_time = {stamp(row["start"]): row for row in output}
+        self.saved_slot_modes = {at: mode for at, mode in self.saved_slot_modes.items()
+                                 if day_start <= at < now}
+        self.saved_slot_modes.update(
+            (at, (row["heating_mode"] == "winter", row["dhw_active"]))
+            for at, row in by_time.items()
+        )
         target_dates = sorted({at.astimezone(tz).date() for at in by_time})
         schedule = getattr(client, "ch_schedule_bits", None)
         rates = getattr(client, "ch_schedule_models", None) or {}
@@ -426,30 +529,13 @@ class HeatCopForecaster:
             ):
                 entry["fallback_reason"] = "forecast_slots_do_not_align_with_local_day"
                 continue
-            observations = []
-            for at in starts:
-                elapsed_end = min(at + step, now)
-                future_start = max(at, now)
-                future_midpoint = future_start + (at + step - future_start) / 2
-                solar = mean_solcast(pv, future_start, at + step)
-                future = (points_at(temp, future_midpoint), points_at(wind, future_midpoint), solar)
-                values = []
-                for name, predicted in zip(("temperature", "wind", "pv"), future):
-                    measured = None
-                    if at < elapsed_end and name in past:
-                        measured = past[name].average(at, elapsed_end)
-                    fraction = max(0.0, (elapsed_end - at) / step)
-                    if fraction >= 1:
-                        values.append(measured)
-                    elif fraction <= 0:
-                        values.append(predicted)
-                    else:
-                        values.append(None if measured is None or predicted is None
-                                      else fraction * measured + (1 - fraction) * predicted)
-                observations.append(tuple(values))
+            observations, reason = daily_inputs(day, starts, step, now, past, temp, wind, pv, self.saved_forecast)
+            if reason:
+                entry["fallback_reason"] = reason
+                continue
             summary = summarize(day, observations, step)
             if summary is None:
-                entry["fallback_reason"] = "incomplete_weather_pv_or_observations"
+                entry["fallback_reason"] = "invalid_daily_inputs"
                 continue
             heat = sum(a * b for a, b in zip(model[0], summary.features))
             cop = model[1][0] + model[1][1] * summary.temperature
@@ -459,10 +545,9 @@ class HeatCopForecaster:
             weights = []
             heating = observations[0][0] <= cfg.winter_mode_below_c
             for at, (temperature, _, _) in zip(starts, observations):
-                if at in by_time:
-                    row = by_time[at]
-                    heating = row["heating_mode"] == "winter"
-                    enabled = heating and not row["dhw_active"]
+                if at in self.saved_slot_modes:
+                    heating, dhw_active = self.saved_slot_modes[at]
+                    enabled = heating and not dhw_active
                 else:
                     if temperature <= cfg.winter_mode_below_c:
                         heating = True
@@ -492,7 +577,9 @@ class HeatCopForecaster:
         models = {entry["model"] for entry in daily.values()}
         return output, {
             "model": next(iter(models)) if len(models) == 1 else "mixed" if models else FALLBACK,
-            "ch_fallback_reason": ",".join(sorted({v["fallback_reason"] for v in daily.values() if "fallback_reason" in v})) or None,
+            "ch_fallback_reason": ",".join(sorted({
+                reason for entry in daily.values() for reason in entry.get("fallback_reason", "").split(",") if reason
+            })) or None,
             **training_diagnostics,
             "ch_daily_models": daily,
             "ch_recovery_enabled": False,
