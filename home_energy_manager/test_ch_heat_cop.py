@@ -5,6 +5,8 @@ from zoneinfo import ZoneInfo
 import pytest
 
 import ch_heat_cop as ch
+import main as legacy
+from common.forecast_slots import production_slot_start
 from main import Config
 from ch_forecast_validation import (
     BASELINE_TABLE, DEGREE_DAY_TABLE, ROLLING_DEGREE_DAY_TABLE,
@@ -142,11 +144,97 @@ def test_daily_allocation_and_day_specific_fallback_keep_public_slot_fields(monk
     selected, attrs, _ = ch.HeatCopForecaster().apply(client, cfg, baseline, tz, issued)
     assert attrs["model"] == "mixed"
     assert attrs["ch_daily_models"]["2026-10-25"]["daily_ch_kwh"] == 6
-    assert attrs["ch_daily_models"]["2026-10-26"]["fallback_reason"] == "incomplete_weather_pv_or_observations"
+    assert attrs["ch_daily_models"]["2026-10-26"]["fallback_reason"] == "incomplete_pv_forecast"
     assert sum(r["ch_kwh"] for r in selected[:50]) == pytest.approx(6)
     assert selected[8] == baseline[8]
     assert selected[50:] == baseline[50:]
     assert [r["start"] for r in selected] == [r["start"] for r in baseline]
+
+
+def test_partial_day_replay_keeps_primary_and_published_remaining_slots(monkeypatch, caplog):
+    tz = ZoneInfo("Europe/London")
+    start = datetime(2027, 1, 1, tzinfo=tz)
+    end = start + timedelta(days=2)
+    step = timedelta(minutes=30)
+    starts = list(ch.period_starts(start, end, step))
+    pv = dict.fromkeys(starts, 0)
+    pv[start] = 120
+    sensors = {}
+    client = type("Client", (), {})()
+    client.get_state = lambda _: {"attributes": {"temperature_unit": "°C", "wind_speed_unit": "km/h"}}
+    client.set_sensor = lambda name, state, attrs: sensors.update({name: (state, attrs)})
+    cfg = Config("sensor.electricity", "sensor.temperature", "weather.test")
+    model = ch.HeatCopForecaster()
+    monkeypatch.setattr(ch.HeatCopForecaster, "refresh_training", lambda *args: ([], None, {}, None))
+    monkeypatch.setattr(ch, "fit", lambda days: (((0, 100, 2, -4), (3, 0.05)), None))
+    monkeypatch.setattr(ch, "solcast_slots", lambda *args: pv)
+    monkeypatch.setattr(ch, "read_history", lambda *args: {})
+    caplog.set_level("INFO", logger="ashp_forecast")
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz):
+            return issued.astimezone(tz)
+
+    monkeypatch.setattr(legacy, "datetime", Clock)
+
+    def replay(forecaster=model):
+        active = production_slot_start(issued)
+        baseline = [
+            {"start": at.isoformat(), "heating_mode": "winter", "dhw_active": at == start,
+             "ch_kwh": 0 if at == start else 0.1, "dhw_kwh": 0.2 if at == start else 0,
+             "energy_kwh": 0.2 if at == start else 0.1}
+            for at in starts if at >= active
+        ]
+        selected, attrs, _ = forecaster.apply(client, cfg, baseline, tz, issued)
+        legacy.publish(client, cfg, 1.6, 14, 1, selected, tz, ch_diagnostics=attrs)
+        today_state, today_attrs = sensors["sensor.ashp_forecast_remaining_today"]
+        return today_state, today_attrs, attrs["ch_daily_models"]["2027-01-02"], selected
+
+    def weather(begin, *, gap=False):
+        return [
+            {"datetime": at.isoformat(), "temperature": 5, "wind_speed": 10}
+            for at in ch.period_starts(begin, end, ch.HOUR)
+            if not (gap and 11 <= at.hour <= 13 and at.date() == start.date())
+        ]
+
+    client.provider_weather = weather(start)
+    issued = start + timedelta(minutes=25)
+    before, attrs, tomorrow_before, slots_before = replay()
+    assert attrs["model"] == ch.MODEL
+    assert "fallback_reason" not in attrs["ch_daily_models"]["2027-01-01"]
+
+    issued = start + timedelta(minutes=36)
+    pv.pop(start)
+    after, attrs, tomorrow_after, slots_after = replay()
+    assert attrs["model"] == ch.MODEL
+    assert attrs["ch_fallback_reason"] is None
+    assert tomorrow_before == tomorrow_after
+    assert slots_before[1:] == slots_after
+    assert before - after == pytest.approx(slots_before[0]["energy_kwh"], abs=0.001)
+
+    issued = start + timedelta(hours=12, minutes=6)
+    client.provider_weather = weather(issued.replace(minute=0))
+    for at in starts:
+        if at < production_slot_start(issued):
+            pv.pop(at, None)
+    _, attrs, tomorrow_midday, _ = replay(ch.HeatCopForecaster())
+    assert attrs["model"] == ch.MODEL
+    assert tomorrow_midday == tomorrow_before
+    assert "observations_missing_slots=25/25" in caplog.text
+
+    missing = issued.replace(minute=30)
+    del pv[missing]
+    _, attrs, _, _ = replay()
+    assert attrs["ch_fallback_reason"] == "incomplete_pv_forecast"
+    assert "pv_missing_slots=1/24" in caplog.text
+
+    pv[missing] = 0
+    client.provider_weather = weather(start, gap=True)
+    _, attrs, tomorrow_after_gap, _ = replay()
+    assert attrs["ch_fallback_reason"] == "incomplete_weather_forecast"
+    assert "weather_missing_slots=4/24 pv_missing_slots=0/24" in caplog.text
+    assert tomorrow_after_gap == tomorrow_before
 
 
 def test_issued_comparison_matches_only_common_issues_and_separates_active_slot():

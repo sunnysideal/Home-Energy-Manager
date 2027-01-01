@@ -20,6 +20,7 @@ from ashp_database import DB_STARTUP_RETRY_SECONDS, is_database_locked
 from ch_schedule import capture as capture_ch_schedule, publish_models as publish_ch_models, state_for
 from common.forecast_slots import production_slot_start
 from ch_heat_cop import HeatCopForecaster
+from ha_errors import HomeAssistantUnavailable
 from ch_forecast_validation import (
     BAND_ADJUSTED_TABLE,
     BASELINE_TABLE,
@@ -257,6 +258,8 @@ def _select_dhw_with_refresh_wait(client: legacy.HAClient, store: legacy.Store, 
                     len(result.values),
                 )
             return result
+        except HomeAssistantUnavailable:
+            raise
         except RuntimeError as exc:
             last_error = exc
             signature = str(exc)
@@ -780,6 +783,24 @@ def _open_forecast_store(client: HorizonHAClient) -> legacy.Store:
             return store
 
 
+def _run_generation(client: HorizonHAClient, store: legacy.Store, cfg, tz: ZoneInfo) -> None:
+    bits = capture_ch_schedule(client, store.db, cfg.ch_schedule_prefix, tz)
+    if bits is None and client.ch_schedule_bits is not None:
+        LOG.warning("CH schedule unavailable/incomplete; retaining last published ASHP forecast")
+        _publish_health(client, "degraded", ch_status="stale", dhw_status="unknown",
+                        reason="ch_schedule_unavailable")
+        return
+    _complete_ch_observations(client, store, cfg, tz)
+    _complete_weather_observations(client, store, cfg, tz)
+    try:
+        legacy.run_once(client, store, cfg, tz)
+        publish_ch_models(client, client.ch_schedule_models or {}, 0.0)
+    except DHWProductionUnavailable as exc:
+        _publish_degraded_ch_forecast(client, store, cfg, tz, str(exc))
+    else:
+        _publish_health(client, "healthy", ch_status="fresh", dhw_status="fresh")
+
+
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     cfg = legacy.Config.load()
@@ -801,16 +822,11 @@ def main() -> None:
     LOG.info("CH=%s temperature=%s weather=%s", cfg.ch_energy_entity, cfg.outdoor_temperature_entity, cfg.weather_entity)
     while True:
         try:
-            capture_ch_schedule(client, store.db, cfg.ch_schedule_prefix, tz)
-            _complete_ch_observations(client, store, cfg, tz)
-            _complete_weather_observations(client, store, cfg, tz)
-            try:
-                legacy.run_once(client, store, cfg, tz)
-                publish_ch_models(client, client.ch_schedule_models or {}, 0.0)
-            except DHWProductionUnavailable as exc:
-                _publish_degraded_ch_forecast(client, store, cfg, tz, str(exc))
-            else:
-                _publish_health(client, "healthy", ch_status="fresh", dhw_status="fresh")
+            _run_generation(client, store, cfg, tz)
+        except HomeAssistantUnavailable as exc:
+            LOG.warning("Retaining last published ASHP forecast: %s", exc)
+            _publish_health(client, "degraded", ch_status="stale", dhw_status="unknown",
+                            reason="home_assistant_unavailable")
         except Exception as exc:
             _publish_health(client, "error", ch_status="error", dhw_status="unknown", reason=str(exc))
             LOG.exception("Forecast update failed")

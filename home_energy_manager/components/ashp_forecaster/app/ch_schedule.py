@@ -11,6 +11,8 @@ import math
 import sqlite3
 from datetime import datetime, timezone, timedelta
 
+from ha_errors import HomeAssistantUnavailable
+
 LOG = logging.getLogger("ashp_forecast")
 DEFAULT_PREFIX = "number.heatpump_heatpump_schedule_"
 MIN_LEARNED_DD = 0.25
@@ -63,6 +65,8 @@ def read_schedule(client, prefix: str) -> dict[str, int] | None:
                 if not math.isfinite(raw) or raw != int(raw) or not (0 <= raw <= 0xFFFFFFFF):
                     return None
                 bits[key] = int(raw)
+            except HomeAssistantUnavailable:
+                raise
             except (KeyError, TypeError, ValueError, RuntimeError, OverflowError):
                 return None
     return bits
@@ -82,12 +86,15 @@ def capture(client, db: sqlite3.Connection, prefix: str, tz, now: datetime | Non
     ensure_schema(db)
     ensure_prefix(db, prefix)
     now = now or datetime.now(tz)
+    if getattr(client, "ch_schedule_prefix", None) != prefix:
+        client.ch_schedule_bits = None
+        client.ch_schedule_prefix = prefix
     bits = read_schedule(client, prefix)
-    client.ch_schedule_bits = bits
     if bits is None:
-        if prefix:
+        if prefix and client.ch_schedule_bits is None:
             LOG.warning("CH schedule unavailable/incomplete; using overall kWh/DD fallback")
         return None
+    client.ch_schedule_bits = bits
     utc = now.astimezone(timezone.utc)
     start = utc.replace(minute=(utc.minute // 30) * 30, second=0, microsecond=0)
     state = state_for(bits, now.astimezone(tz))
